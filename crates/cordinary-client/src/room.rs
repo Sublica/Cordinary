@@ -224,10 +224,10 @@ impl RoomWs {
     async fn close_graceful(&mut self) {
         match self {
             Self::Tls(ws) => {
-                let _ = ws.close(None).await;
+                let _ = tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None).await;
             }
             Self::PlainLoopback(ws) => {
-                let _ = ws.close(None).await;
+                let _ = tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None).await;
             }
         }
     }

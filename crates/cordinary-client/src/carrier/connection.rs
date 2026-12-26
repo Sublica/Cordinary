@@ -435,7 +435,7 @@ async fn io_loop(
                         // dropped. Send a graceful Close (1000) and flush so
                         // the station drops the socket now instead of
                         // holding a stale hibernated one.
-                        let _ = ws.close(None).await;
+                        let _ = tokio_tungstenite::WebSocketStream::close(&mut ws, None).await;
                         break StationError::Ambiguous;
                     }
                 }
