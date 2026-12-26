@@ -1,0 +1,34 @@
+[package]
+name = "cordinary"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Zero-I/O safe-Rust Cordinary cryptographic protocol standard library and Pactium light-client proof verifier."
+repository = "https://github.com/Sublica/Cordinary"
+readme = "README.md"
+keywords = ["cordinary", "protocol", "cryptography", "post-quantum"]
+categories = ["cryptography", "network-programming"]
+
+[dependencies]
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["signature", "zeroize"] }
+getrandom = "=0.4.3"
+hkdf = { version = "=0.13.0", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "=0.3.2", default-features = false, features = ["alloc", "zeroize"] }
+ryu-js = "1.0.3"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = { version = "1.0.143", features = ["float_roundtrip"] }
+sha2 = { version = "=0.11.0", default-features = false }
+unicode-normalization = { version = "0.1.24", default-features = false }
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "=1.9.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
