@@ -303,7 +303,11 @@ async fn spawn_blind_room_station(
                             let _ = ws.send(Message::Binary(res.into())).await;
                         }
                         Ok(RoomClientFrame::Ack { delivery_sequence }) => {
-                            store.lock().unwrap().acked_sequences.push(delivery_sequence);
+                            store
+                                .lock()
+                                .unwrap()
+                                .acked_sequences
+                                .push(delivery_sequence);
                         }
                         _ => break,
                     }
