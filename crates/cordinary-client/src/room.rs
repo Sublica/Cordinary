@@ -28,6 +28,9 @@ use cordinary::pactium::{
 const DEFAULT_MAX_INFLIGHT: usize = 16;
 const DEFAULT_KEEPALIVE_MS: u64 = 30_000;
 const SNAPSHOT_ENVELOPE_DOMAIN: &str = "pactium.snapshot.v1";
+const INBOUND_CHANNEL_CAPACITY: usize = 4096;
+const MAX_SYNC_PAGE_LIMIT: u32 = 256;
+const MAX_SYNC_PAGES: usize = 1024;
 
 /// Transport configuration for connecting [`BlindRoomClient`] to a BadTower
 /// station's `cordinary.room.v1` endpoint.
@@ -150,6 +153,19 @@ pub struct SyncReceipt {
     pub state_root: [u8; 32],
 }
 
+/// Unacknowledged batch of events and snapshots collected across one or more
+/// `ROOM_SYNC_REQ` pages. Callers MUST verify and persist every item before
+/// calling [`BlindRoomClient::ack`] (or use [`BlindRoomClient::verify_and_ack_event`]
+/// / [`BlindRoomClient::verify_persist_and_ack_event`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyncedRoomBatch {
+    pub events: Vec<RoomInboundEvent>,
+    pub snapshots: Vec<RoomInboundSnapshot>,
+    pub head_hashes: Vec<[u8; 32]>,
+    pub state_root: [u8; 32],
+    pub pages_fetched: usize,
+}
+
 /// One inbound encrypted room event delivered by the station.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RoomInboundEvent {
@@ -236,7 +252,7 @@ impl RoomWs {
 /// High-performance multiplexed async client for `cordinary.room.v1` blind rooms.
 pub struct BlindRoomClient {
     outbound: mpsc::UnboundedSender<Message>,
-    inbound: mpsc::UnboundedReceiver<Result<RoomInbound, RoomError>>,
+    inbound: mpsc::Receiver<Result<RoomInbound, RoomError>>,
     pending: Arc<PendingMap>,
     slots: Arc<Semaphore>,
     next_request: std::sync::atomic::AtomicU32,
@@ -319,7 +335,7 @@ impl BlindRoomClient {
         };
 
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CHANNEL_CAPACITY);
         let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
         let io_pending = Arc::clone(&pending);
         tokio::spawn(room_io_loop(
@@ -538,7 +554,8 @@ impl BlindRoomClient {
         }
     }
 
-    /// Receives the next inbound room event or snapshot frame.
+    /// Receives the next inbound room event or snapshot frame without sending
+    /// any automatic `ROOM_ACK`.
     pub async fn next_event(&mut self) -> Result<RoomInbound, RoomError> {
         match self.inbound.recv().await {
             Some(Ok(item)) => Ok(item),
@@ -547,7 +564,143 @@ impl BlindRoomClient {
         }
     }
 
+    /// Non-blocking drain of one already-buffered inbound room frame without
+    /// sending any automatic `ROOM_ACK`.
+    pub fn try_next_event(&mut self) -> Result<Option<RoomInbound>, RoomError> {
+        match self.inbound.try_recv() {
+            Ok(Ok(item)) => Ok(Some(item)),
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(RoomError::Ambiguous),
+        }
+    }
+
+    /// Fetches one bounded `ROOM_SYNC_REQ` page and drains all frames emitted
+    /// before `ROOM_SYNC_DONE` without auto-ACKing any unverified frame.
+    pub async fn sync_page(
+        &mut self,
+        known_heads: Vec<[u8; 32]>,
+        from_epoch: u64,
+        limit: u32,
+    ) -> Result<SyncedRoomBatch, RoomError> {
+        let receipt = self.request_sync(known_heads, from_epoch, limit).await?;
+        let mut events = Vec::new();
+        let mut snapshots = Vec::new();
+        while let Some(item) = self.try_next_event()? {
+            match item {
+                RoomInbound::Event(ev) => events.push(ev),
+                RoomInbound::Snapshot(snap) => snapshots.push(snap),
+            }
+        }
+        Ok(SyncedRoomBatch {
+            events,
+            snapshots,
+            head_hashes: receipt.head_hashes,
+            state_root: receipt.state_root,
+            pages_fetched: 1,
+        })
+    }
+
+    /// Multi-page sync loop that drains >256-event room backlogs by advancing
+    /// `known_heads` to each page's returned frontier until fewer than
+    /// `page_limit` events are returned or the frontier reaches a fixed point.
+    ///
+    /// Never auto-ACKs any frame; callers must cryptographically verify and
+    /// persist each event before ACKing.
+    pub async fn sync_all(
+        &mut self,
+        initial_known_heads: Vec<[u8; 32]>,
+        from_epoch: u64,
+        page_limit: u32,
+    ) -> Result<SyncedRoomBatch, RoomError> {
+        let effective_limit = page_limit.clamp(1, MAX_SYNC_PAGE_LIMIT);
+        let mut current_heads = normalize_heads(initial_known_heads);
+        let mut all_events = Vec::new();
+        let mut all_snapshots = Vec::new();
+        let mut seen_hashes = std::collections::HashSet::new();
+        let mut last_state_root = self.initial_state_root;
+        let mut pages_fetched = 0usize;
+
+        for _ in 0..MAX_SYNC_PAGES {
+            let page = self
+                .sync_page(current_heads.clone(), from_epoch, effective_limit)
+                .await?;
+            pages_fetched += 1;
+            let page_event_count = page.events.len();
+            for ev in page.events {
+                if seen_hashes.insert(ev.event_hash) {
+                    all_events.push(ev);
+                }
+            }
+            all_snapshots.extend(page.snapshots);
+            last_state_root = page.state_root;
+            let next_heads = normalize_heads(page.head_hashes);
+            let done = page_event_count < effective_limit as usize
+                || next_heads.is_empty()
+                || next_heads == current_heads;
+            current_heads = next_heads;
+            if done {
+                break;
+            }
+        }
+
+        Ok(SyncedRoomBatch {
+            events: all_events,
+            snapshots: all_snapshots,
+            head_hashes: current_heads,
+            state_root: last_state_root,
+            pages_fetched,
+        })
+    }
+
+    /// Decodes, cryptographically verifies (Hash-DAG parent linkage, fork-freedom,
+    /// event hash, and AEAD decryption) via `compactor`, and ONLY THEN sends
+    /// `ROOM_ACK` for `event.delivery_sequence`.
+    pub async fn verify_and_ack_event(
+        &self,
+        event: &RoomInboundEvent,
+        compactor: &mut BlindRoomCompactor,
+        enforce_event_hash: bool,
+    ) -> Result<Vec<u8>, RoomError> {
+        self.verify_persist_and_ack_event(event, compactor, enforce_event_hash, |_| Ok(()))
+            .await
+    }
+
+    /// Decodes, cryptographically verifies via `compactor`, runs caller
+    /// persistence `persist(&plaintext)`, and ONLY sends `ROOM_ACK` if both
+    /// verification and persistence succeed.
+    pub async fn verify_persist_and_ack_event<F>(
+        &self,
+        event: &RoomInboundEvent,
+        compactor: &mut BlindRoomCompactor,
+        enforce_event_hash: bool,
+        persist: F,
+    ) -> Result<Vec<u8>, RoomError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), RoomError>,
+    {
+        let sealed = SealedRoomEvent::decode(&event.encrypted_event).map_err(RoomError::Crypto)?;
+        if sealed.payload_cid != event.payload_cid
+            || sealed.epoch != event.epoch
+            || sealed.parent_hashes != event.parent_hashes
+        {
+            return Err(RoomError::InvalidCommitment);
+        }
+        let plaintext = compactor.admit_and_open_event(
+            event.event_hash,
+            event.delivery_sequence,
+            &sealed,
+            event.state_root,
+            enforce_event_hash,
+        )?;
+        persist(&plaintext)?;
+        self.ack(event.delivery_sequence).await?;
+        Ok(plaintext)
+    }
+
     /// Acknowledges one room delivery sequence so the station can advance cursor.
+    /// Callers MUST only invoke this after decoding, verifying, and durably
+    /// persisting the corresponding event.
     pub async fn ack(&self, delivery_sequence: u64) -> Result<(), RoomError> {
         let encoded = RoomClientFrame::Ack { delivery_sequence }
             .encode()
@@ -770,7 +923,7 @@ async fn read_room_frame(ws: &mut RoomWs) -> Result<RoomStationFrame, RoomError>
 async fn room_io_loop(
     mut ws: RoomWs,
     mut outbound: mpsc::UnboundedReceiver<Message>,
-    inbound: mpsc::UnboundedSender<Result<RoomInbound, RoomError>>,
+    inbound: mpsc::Sender<Result<RoomInbound, RoomError>>,
     pending: Arc<PendingMap>,
     keepalive: Duration,
 ) {
@@ -821,16 +974,22 @@ async fn room_io_loop(
                             state_root,
                             pactium_envelope_json,
                         }) => {
-                            let _ = inbound.send(Ok(RoomInbound::Event(RoomInboundEvent {
-                                delivery_sequence,
-                                event_hash,
-                                epoch,
-                                parent_hashes,
-                                payload_cid,
-                                encrypted_event,
-                                state_root,
-                                pactium_envelope_json,
-                            })));
+                            if inbound
+                                .send(Ok(RoomInbound::Event(RoomInboundEvent {
+                                    delivery_sequence,
+                                    event_hash,
+                                    epoch,
+                                    parent_hashes,
+                                    payload_cid,
+                                    encrypted_event,
+                                    state_root,
+                                    pactium_envelope_json,
+                                })))
+                                .await
+                                .is_err()
+                            {
+                                break RoomError::Ambiguous;
+                            }
                         }
                         Ok(RoomStationFrame::Snapshot {
                             epoch,
@@ -841,15 +1000,21 @@ async fn room_io_loop(
                             encrypted_snapshot,
                             pactium_proof_json,
                         }) => {
-                            let _ = inbound.send(Ok(RoomInbound::Snapshot(RoomInboundSnapshot {
-                                epoch,
-                                prev_state_root,
-                                delta_merkle_root,
-                                next_state_root,
-                                snapshot_cid,
-                                encrypted_snapshot,
-                                pactium_proof_json,
-                            })));
+                            if inbound
+                                .send(Ok(RoomInbound::Snapshot(RoomInboundSnapshot {
+                                    epoch,
+                                    prev_state_root,
+                                    delta_merkle_root,
+                                    next_state_root,
+                                    snapshot_cid,
+                                    encrypted_snapshot,
+                                    pactium_proof_json,
+                                })))
+                                .await
+                                .is_err()
+                            {
+                                break RoomError::Ambiguous;
+                            }
                         }
                         _ => break RoomError::Protocol,
                     },
@@ -895,7 +1060,13 @@ async fn room_io_loop(
             }
         }
     }
-    let _ = inbound.send(Err(fatal));
+    let _ = inbound.send(Err(fatal)).await;
+}
+
+fn normalize_heads(mut heads: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    heads.sort_unstable();
+    heads.dedup();
+    heads
 }
 
 fn is_loopback(url: &url::Url) -> bool {

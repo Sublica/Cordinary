@@ -78,6 +78,7 @@ struct BlindStationStorage {
     raw_snapshot_blobs: Vec<Vec<u8>>,
     events: Vec<StoredRoomEvent>,
     snapshots: Vec<StoredRoomSnapshot>,
+    acked_sequences: Vec<u64>,
 }
 
 async fn spawn_blind_room_station(
@@ -180,23 +181,59 @@ async fn spawn_blind_room_station(
                             .unwrap();
                             let _ = ws.send(Message::Binary(res.into())).await;
                         }
-                        Ok(RoomClientFrame::SyncReq { request_id, .. }) => {
+                        Ok(RoomClientFrame::SyncReq {
+                            request_id,
+                            known_heads,
+                            from_epoch,
+                            limit,
+                        }) => {
                             let (events, snapshots) = {
                                 let guard = store.lock().unwrap();
                                 (guard.events.clone(), guard.snapshots.clone())
                             };
+                            let mut known = std::collections::HashSet::new();
+                            let by_hash: std::collections::HashMap<[u8; 32], &StoredRoomEvent> =
+                                events.iter().map(|e| (e.ev_hash, e)).collect();
+                            let mut walk: Vec<[u8; 32]> = known_heads.clone();
+                            while let Some(h) = walk.pop() {
+                                if !known.insert(h) {
+                                    continue;
+                                }
+                                if let Some(node) = by_hash.get(&h) {
+                                    for p in &node.parents {
+                                        if !known.contains(p) {
+                                            walk.push(*p);
+                                        }
+                                    }
+                                }
+                            }
+                            let missing: Vec<&StoredRoomEvent> = events
+                                .iter()
+                                .filter(|e| e.epoch >= from_epoch && !known.contains(&e.ev_hash))
+                                .collect();
+                            let page_limit = (limit as usize).min(256);
+                            let has_more = missing.len() > page_limit;
+                            let delivered = if has_more {
+                                &missing[..page_limit]
+                            } else {
+                                &missing[..]
+                            };
+                            let mut frontier: std::collections::BTreeSet<[u8; 32]> =
+                                known_heads.into_iter().collect();
                             let mut last_root = [0_u8; 32];
-                            let mut heads = Vec::new();
-                            for ev in events {
+                            for ev in delivered {
+                                for p in &ev.parents {
+                                    frontier.remove(p);
+                                }
+                                frontier.insert(ev.ev_hash);
                                 last_root = ev.state_root;
-                                heads = vec![ev.ev_hash];
                                 let frame = RoomStationFrame::Event {
                                     delivery_sequence: ev.seq,
                                     event_hash: ev.ev_hash,
                                     epoch: ev.epoch,
-                                    parent_hashes: ev.parents,
+                                    parent_hashes: ev.parents.clone(),
                                     payload_cid: ev.cid,
-                                    encrypted_event: ev.blob,
+                                    encrypted_event: ev.blob.clone(),
                                     state_root: ev.state_root,
                                     pactium_envelope_json: None,
                                 }
@@ -219,6 +256,7 @@ async fn spawn_blind_room_station(
                                 .unwrap();
                                 let _ = ws.send(Message::Binary(frame.into())).await;
                             }
+                            let heads: Vec<[u8; 32]> = frontier.into_iter().collect();
                             let done = RoomStationFrame::SyncDone {
                                 request_id,
                                 head_hashes: heads,
@@ -264,7 +302,9 @@ async fn spawn_blind_room_station(
                             .unwrap();
                             let _ = ws.send(Message::Binary(res.into())).await;
                         }
-                        Ok(RoomClientFrame::Ack { .. }) => {}
+                        Ok(RoomClientFrame::Ack { delivery_sequence }) => {
+                            store.lock().unwrap().acked_sequences.push(delivery_sequence);
+                        }
                         _ => break,
                     }
                 }
@@ -496,5 +536,143 @@ async fn blind_room_pipelined_sync_compaction_zero_plaintext_and_fork_rejection(
                 .any(|w| w == canary_phrase),
             "ZERO plaintext allowed in blind room station storage!"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blind_room_sync_all_drains_over_256_backlog_and_never_acks_before_verify_and_persist() {
+    let alice = make_party(11, MemberRole::StateAuthority);
+    let bob = make_party(12, MemberRole::Member);
+    let members = vec![alice.key.clone(), bob.key.clone()];
+    let room_id = [0x42; 32];
+
+    let (alice_epoch, wrapped) =
+        EpochTreeState::create_genesis(room_id, members.clone(), &[0x77; 32]).unwrap();
+    let bob_epoch = EpochTreeState::join_from_wrapped(
+        room_id,
+        0,
+        members,
+        &bob.x25519_secret,
+        &bob.ml_kem_seed,
+        wrapped
+            .iter()
+            .find(|w| w.recipient_endpoint == bob.endpoint_id)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let storage = Arc::new(Mutex::new(BlindStationStorage::default()));
+    let port = spawn_blind_room_station(room_id, Arc::clone(&storage)).await;
+    let mut cfg = RoomTransportConfig::new(format!("ws://127.0.0.1:{port}"), "test-bearer-token");
+    cfg.allow_insecure_loopback = true;
+
+    let alice_client = BlindRoomClient::connect(&cfg, &alice_epoch, [0; 32])
+        .await
+        .expect("alice connect");
+
+    // Append a 300-event causal Hash-DAG chain (>256 single-page ceiling).
+    let total_events: usize = 300;
+    let mut parent_hashes: Vec<[u8; 32]> = Vec::new();
+    for i in 0..total_events {
+        let mut msg_id = [0_u8; 16];
+        msg_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let mut dek_entropy = [0_u8; 32];
+        dek_entropy[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        let mut wrap_nonce = [0_u8; 12];
+        wrap_nonce[..8].copy_from_slice(&(i as u64 + 1000).to_be_bytes());
+        let mut content_nonce = [0_u8; 12];
+        content_nonce[..8].copy_from_slice(&(i as u64 + 2000).to_be_bytes());
+        let payload = format!("causal-msg-{i}");
+        let sealed = seal_room_event(
+            &alice_epoch,
+            msg_id,
+            &parent_hashes,
+            payload.as_bytes(),
+            &dek_entropy,
+            wrap_nonce,
+            content_nonce,
+        )
+        .unwrap();
+        let receipt = alice_client
+            .append_event(&alice_epoch, &sealed, &[0; 32], None)
+            .await
+            .expect("append event");
+        parent_hashes = vec![receipt.event_hash.expect("event hash")];
+    }
+
+    // Bob syncs the entire 300-event backlog across 2 pages (256 + 44).
+    let mut bob_client = BlindRoomClient::connect(&cfg, &bob_epoch, [0; 32])
+        .await
+        .expect("bob connect");
+    let batch = bob_client
+        .sync_all(Vec::new(), 0, 256)
+        .await
+        .expect("multi-page sync_all");
+    assert_eq!(batch.pages_fetched, 2);
+    assert_eq!(batch.events.len(), total_events);
+    assert_eq!(batch.head_hashes, parent_hashes);
+
+    // P1-5: sync_all MUST NOT auto-ACK any frame before verification & persistence!
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        storage.lock().unwrap().acked_sequences.is_empty(),
+        "BlindRoomClient must never auto-ACK unverified frames"
+    );
+
+    let mut bob_compactor = BlindRoomCompactor::new(bob_epoch, [0; 32]);
+
+    // A tampered frame MUST fail verification and MUST NOT be ACKed.
+    let mut tampered = batch.events[0].clone();
+    tampered.encrypted_event[0] ^= 0xff;
+    assert!(
+        bob_client
+            .verify_and_ack_event(&tampered, &mut bob_compactor, true)
+            .await
+            .is_err()
+    );
+
+    // A frame whose local persistence fails MUST NOT be ACKed.
+    let mut persisted_count = 0usize;
+    assert!(
+        bob_client
+            .verify_persist_and_ack_event(&batch.events[0], &mut bob_compactor, true, |_| {
+                Err(RoomError::Io(std::io::Error::other("disk full")))
+            })
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        storage.lock().unwrap().acked_sequences.is_empty(),
+        "failed verification or persistence must not send ROOM_ACK"
+    );
+
+    // Verify, persist, and ACK all 300 ancestor events in topological order.
+    for (idx, ev) in batch.events.iter().enumerate() {
+        let expected = format!("causal-msg-{idx}");
+        let plaintext = bob_client
+            .verify_persist_and_ack_event(ev, &mut bob_compactor, true, |pt| {
+                assert_eq!(pt, expected.as_bytes());
+                persisted_count += 1;
+                Ok(())
+            })
+            .await
+            .expect("verify, persist, and ack honest event");
+        assert_eq!(plaintext, expected.as_bytes());
+    }
+    assert_eq!(persisted_count, total_events);
+
+    // Confirm all 300 verified sequences landed as ROOM_ACK on the station.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let len = storage.lock().unwrap().acked_sequences.len();
+        if len == total_events {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {total_events} ACKs, got {len}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
