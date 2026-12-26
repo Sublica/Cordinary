@@ -26,7 +26,7 @@ pub const PACTIUM_PROTOCOL: &str = "pactium.v1";
 pub const PACTIUM_ENVELOPE_VERSION: u64 = 1;
 pub const PACTIUM_CRYPTO_SUITE: &str = "pq-mldsa87-v1";
 pub const PACTIUM_ALG_ML_DSA_87: &str = "ml-dsa-87";
-pub const MAX_ENVELOPE_SIGNATURES: usize = 4;
+pub const MAX_ENVELOPE_SIGNATURES: usize = 64;
 pub const MAX_SAFE_JCS_INTEGER: i64 = 9_007_199_254_740_991;
 pub const MIN_SAFE_JCS_INTEGER: i64 = -9_007_199_254_740_991;
 
@@ -34,7 +34,10 @@ pub const ENVELOPE_DOMAIN_DEFAULT: &str = "pactium.v1.envelope";
 pub const ENVELOPE_DOMAIN_RECEIPT: &str = "pactium.v1.receipt";
 pub const ENVELOPE_DOMAIN_BLIND_COMMIT: &str = "pactium.v1.blind-commit";
 pub const ENVELOPE_DOMAIN_SNAPSHOT: &str = "pactium.v1.snapshot";
+pub const ENVELOPE_DOMAIN_SNAPSHOT_LEGACY: &str = "pactium.snapshot.v1";
 pub const ENVELOPE_DOMAIN_LEDGER_HEAD: &str = "pactium.v1.ledger-head";
+pub const ENVELOPE_DOMAIN_EPOCH_TRANSITION: &str = "pactium.v1.epoch-transition";
+pub const ENVELOPE_DOMAIN_ROOM_CONFIG: &str = "pactium.v1.room-config";
 
 pub const PROOF_TYPE_LEDGER_INCLUSION: &str = "ledger.inclusion.audit-path";
 pub const PROOF_TYPE_LEDGER_CONSISTENCY: &str = "ledger.consistency.audit-path";
@@ -502,9 +505,20 @@ fn resolve_hash_domain(domain: &str) -> String {
         "ledger.head.signing" => "pactium.v1.ledger.head.signing".to_owned(),
         "mpc.shamir.secret" => "pactium.v1.mpc.shamir.secret".to_owned(),
         "mpc.shamir.share" => "pactium.v1.mpc.shamir.share".to_owned(),
+        "operation.intent" => "pactium.v1.operation.intent".to_owned(),
+        "operation.outcome" => "pactium.v1.operation.outcome".to_owned(),
+        "operation.receipt" => "pactium.v1.operation.receipt".to_owned(),
+        "operation.receipt.change" => "pactium.v1.operation.receipt.change".to_owned(),
+        "operation.receipt.result" => "pactium.v1.operation.receipt.result".to_owned(),
+        "operation.subject" => "pactium.v1.operation.subject".to_owned(),
+        "proof.bundle" => "pactium.v1.proof.bundle".to_owned(),
+        "proof.envelope" => "pactium.v1.proof.envelope".to_owned(),
+        "proof.extension" => "pactium.v1.proof.extension".to_owned(),
         "snapshot.delta" => "pactium.v1.snapshot.delta".to_owned(),
         "snapshot.transition" => "pactium.v1.snapshot.transition".to_owned(),
         "state.commit" => "pactium.v1.state.commit".to_owned(),
+        "verifier.manifest" => "pactium.v1.verifier.manifest".to_owned(),
+        "workspace.projection" => "pactium.v1.workspace.projection".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -1015,7 +1029,7 @@ pub fn verify_pactium_flat_receipt(
     Ok(signers)
 }
 
-/// Signs `core` under `domain` with 1..=4 ML-DSA-87 signers `(key_id, seed_32b)`.
+/// Signs `core` under `domain` with `1..=MAX_ENVELOPE_SIGNATURES` ML-DSA-87 signers `(key_id, seed_32b)`.
 pub fn sign_envelope(
     domain: &str,
     core: Value,
@@ -1093,6 +1107,283 @@ pub fn verify_signed_envelope(
         ));
     }
     Ok(verified_keys)
+}
+
+/// Signer entry inside a rotated quorum policy carried by
+/// `pactium.v1.epoch-transition` or `pactium.v1.room-config`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochTransitionQuorumSigner {
+    pub key_id: String,
+    pub pubkey_hex: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+}
+
+/// Quorum policy carried by `pactium.v1.epoch-transition` or
+/// `pactium.v1.room-config` envelopes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochTransitionQuorumPolicy {
+    pub min_signers: usize,
+    pub eligible_signers: Vec<EpochTransitionQuorumSigner>,
+}
+
+/// Canonical payload for `pactium.v1.epoch-transition` signed by the
+/// `prev_epoch` quorum.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochTransitionPayload {
+    pub room_id: String,
+    pub prev_epoch: u64,
+    pub next_epoch: u64,
+    pub next_write_token_key_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_tree_root_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_quorum_policy: Option<EpochTransitionQuorumPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_bundle_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_hashes: Option<Vec<String>>,
+}
+
+/// Canonical payload for `pactium.v1.room-config` authorizing initial or
+/// updated room configuration on a BadTower station.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomConfigPayload {
+    pub room_id: String,
+    pub prev_epoch: u64,
+    pub next_epoch: u64,
+    pub write_token_key_hex: String,
+    pub quorum_policy: EpochTransitionQuorumPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root_hex: Option<String>,
+}
+
+fn validate_quorum_policy_spec(policy: &EpochTransitionQuorumPolicy) -> Result<(), Error> {
+    if policy.eligible_signers.is_empty()
+        || policy.eligible_signers.len() > MAX_ENVELOPE_SIGNATURES
+        || policy.min_signers == 0
+        || policy.min_signers > policy.eligible_signers.len()
+    {
+        return Err(validation(ErrorCode::BoundExceeded));
+    }
+    let mut seen = BTreeSet::new();
+    for signer in &policy.eligible_signers {
+        if signer.key_id.is_empty() || !seen.insert(signer.key_id.as_str()) {
+            return Err(validation(ErrorCode::InvalidRepresentation));
+        }
+        let pk = decode_hex(&signer.pubkey_hex)?;
+        if pk.len() != crate::provider::ML_DSA_87_PUBLIC_KEY_BYTES {
+            return Err(validation(ErrorCode::InvalidRepresentation));
+        }
+    }
+    Ok(())
+}
+
+fn validate_non_zero_hex32(hex: &str) -> Result<[u8; 32], Error> {
+    let bytes = decode_hex_32(hex)?;
+    if bytes == [0_u8; 32] {
+        return Err(validation(ErrorCode::InvalidRepresentation));
+    }
+    Ok(bytes)
+}
+
+fn verify_wrapped_or_flat_domain_envelope(
+    envelope_json: &Value,
+    expected_domain: &str,
+    key_resolver: &KeyResolver<'_>,
+    min_signers: usize,
+) -> Result<Value, Error> {
+    if min_signers == 0 {
+        return Err(validation(ErrorCode::BoundExceeded));
+    }
+    let obj = envelope_json
+        .as_object()
+        .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+    if obj.contains_key("core") {
+        let wrapped: SignedEnvelope = serde_json::from_value(envelope_json.clone())
+            .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+        if wrapped.domain != expected_domain {
+            return Err(validation(ErrorCode::UnknownProfile));
+        }
+        verify_signed_envelope(&wrapped, key_resolver, min_signers)?;
+        return Ok(wrapped.core);
+    }
+
+    if obj.get("v").and_then(Value::as_u64) != Some(PACTIUM_ENVELOPE_VERSION)
+        || obj.get("cryptoSuite").and_then(Value::as_str) != Some(PACTIUM_CRYPTO_SUITE)
+    {
+        return Err(validation(ErrorCode::UnknownProfile));
+    }
+    if let Some(domain) = obj.get("domain").and_then(Value::as_str)
+        && domain != expected_domain
+    {
+        return Err(validation(ErrorCode::UnknownProfile));
+    }
+    let sigs_val = obj
+        .get("signatures")
+        .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+    let signatures: Vec<EnvelopeSignature> = serde_json::from_value(sigs_val.clone())
+        .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    if signatures.is_empty() || signatures.len() > MAX_ENVELOPE_SIGNATURES {
+        return Err(validation(ErrorCode::BoundExceeded));
+    }
+    let mut core_map = obj.clone();
+    core_map.remove("signatures");
+    let core_val = Value::Object(core_map);
+    let signing_input = envelope_signing_input(expected_domain, &core_val)?;
+
+    let mut seen = BTreeSet::new();
+    let mut verified = 0_usize;
+    for entry in &signatures {
+        if entry.alg != PACTIUM_ALG_ML_DSA_87 {
+            return Err(validation(ErrorCode::UnknownProfile));
+        }
+        if entry.key_id.is_empty() || !seen.insert((entry.alg.as_str(), entry.key_id.as_str())) {
+            return Err(validation(ErrorCode::Replay));
+        }
+        let Some(public_key) = key_resolver(&entry.key_id) else {
+            return Err(Error::terminal(
+                ErrorCode::AuthorizationFailed,
+                Stage::Validation,
+            ));
+        };
+        let sig_bytes = decode_sig_bytes(&entry.sig)?;
+        RustCryptoProvider.ml_dsa_87_verify(&public_key, &signing_input, &sig_bytes)?;
+        verified += 1;
+    }
+    if verified < min_signers {
+        return Err(Error::terminal(
+            ErrorCode::AuthorizationFailed,
+            Stage::Validation,
+        ));
+    }
+    Ok(core_val)
+}
+
+/// Signs a canonical `pactium.v1.epoch-transition` envelope under `prev_epoch`
+/// quorum signers.
+pub fn sign_epoch_transition_envelope(
+    payload: &EpochTransitionPayload,
+    signers: &[(&str, &[u8; 32])],
+) -> Result<SignedEnvelope, Error> {
+    decode_hex_32(&payload.room_id)?;
+    let expected_next = payload
+        .prev_epoch
+        .checked_add(1)
+        .ok_or_else(|| validation(ErrorCode::CounterOverflow))?;
+    if payload.next_epoch != expected_next {
+        return Err(validation(ErrorCode::InvalidTransition));
+    }
+    validate_non_zero_hex32(&payload.next_write_token_key_hex)?;
+    if let Some(tree_root) = &payload.next_tree_root_hex {
+        decode_hex_32(tree_root)?;
+    }
+    if let Some(policy) = &payload.next_quorum_policy {
+        validate_quorum_policy_spec(policy)?;
+    }
+    let core =
+        serde_json::to_value(payload).map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    sign_envelope(ENVELOPE_DOMAIN_EPOCH_TRANSITION, core, signers)
+}
+
+/// Verifies a `pactium.v1.epoch-transition` envelope (wrapped or flat) against
+/// the `prev_epoch` quorum policy, binding `room_id`, `prev_epoch`,
+/// `next_epoch == prev_epoch + 1`, non-zero `next_write_token_key_hex`, and
+/// optional rotated `next_quorum_policy`.
+pub fn verify_epoch_transition_envelope(
+    envelope_json: &Value,
+    expected_room_id: &[u8; 32],
+    expected_prev_epoch: u64,
+    key_resolver: &KeyResolver<'_>,
+    min_signers: usize,
+) -> Result<EpochTransitionPayload, Error> {
+    let core = verify_wrapped_or_flat_domain_envelope(
+        envelope_json,
+        ENVELOPE_DOMAIN_EPOCH_TRANSITION,
+        key_resolver,
+        min_signers,
+    )?;
+    let payload: EpochTransitionPayload =
+        serde_json::from_value(core).map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    let expected_room_hex = encode_hex(expected_room_id);
+    let expected_next_epoch = expected_prev_epoch
+        .checked_add(1)
+        .ok_or_else(|| validation(ErrorCode::CounterOverflow))?;
+    if payload.room_id != expected_room_hex
+        || payload.prev_epoch != expected_prev_epoch
+        || payload.next_epoch != expected_next_epoch
+    {
+        return Err(validation(ErrorCode::InvalidTransition));
+    }
+    validate_non_zero_hex32(&payload.next_write_token_key_hex)?;
+    if let Some(tree_root) = &payload.next_tree_root_hex {
+        decode_hex_32(tree_root)?;
+    }
+    if let Some(policy) = &payload.next_quorum_policy {
+        validate_quorum_policy_spec(policy)?;
+    }
+    Ok(payload)
+}
+
+/// Signs a canonical `pactium.v1.room-config` envelope authorizing room setup
+/// or policy update on a BadTower station.
+pub fn sign_room_config_envelope(
+    payload: &RoomConfigPayload,
+    signers: &[(&str, &[u8; 32])],
+) -> Result<SignedEnvelope, Error> {
+    decode_hex_32(&payload.room_id)?;
+    validate_non_zero_hex32(&payload.write_token_key_hex)?;
+    validate_quorum_policy_spec(&payload.quorum_policy)?;
+    if let Some(sr) = &payload.state_root_hex {
+        decode_hex_32(sr)?;
+    }
+    let core =
+        serde_json::to_value(payload).map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    sign_envelope(ENVELOPE_DOMAIN_ROOM_CONFIG, core, signers)
+}
+
+/// Verifies a `pactium.v1.room-config` envelope (wrapped or flat) against the
+/// authorizing quorum policy.
+pub fn verify_room_config_envelope(
+    envelope_json: &Value,
+    expected_room_id: &[u8; 32],
+    expected_prev_epoch: Option<u64>,
+    key_resolver: &KeyResolver<'_>,
+    min_signers: usize,
+) -> Result<RoomConfigPayload, Error> {
+    let core = verify_wrapped_or_flat_domain_envelope(
+        envelope_json,
+        ENVELOPE_DOMAIN_ROOM_CONFIG,
+        key_resolver,
+        min_signers,
+    )?;
+    let payload: RoomConfigPayload =
+        serde_json::from_value(core).map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    if payload.room_id != encode_hex(expected_room_id) {
+        return Err(validation(ErrorCode::ContentIdentityMismatch));
+    }
+    if let Some(prev) = expected_prev_epoch {
+        let allowed_next = prev
+            .checked_add(1)
+            .ok_or_else(|| validation(ErrorCode::CounterOverflow))?;
+        if payload.prev_epoch != prev
+            || (payload.next_epoch != prev && payload.next_epoch != allowed_next)
+        {
+            return Err(validation(ErrorCode::InvalidTransition));
+        }
+    }
+    validate_non_zero_hex32(&payload.write_token_key_hex)?;
+    validate_quorum_policy_spec(&payload.quorum_policy)?;
+    if let Some(sr) = &payload.state_root_hex {
+        decode_hex_32(sr)?;
+    }
+    Ok(payload)
 }
 
 // ============================================================================
@@ -1314,6 +1605,8 @@ pub struct PactiumBlindCommit {
     pub commit_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blind_token: Option<PactiumBlindWriteToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<Value>,
 }
 
 /// Computes canonical `commitHash` for a [`PactiumBlindCommit`].
@@ -1772,6 +2065,9 @@ impl HashDagVerifier {
             payload_cid: checkpoint_hash,
             state_root,
         };
+        self.nodes.clear();
+        self.seq_index.clear();
+        self.causal_state_index.clear();
         self.nodes.insert(checkpoint_hash, anchor);
         self.heads.clear();
         self.heads.insert(checkpoint_hash);
@@ -1997,17 +2293,102 @@ pub fn compute_next_state_root(
     RustCryptoProvider.sha256(&input)
 }
 
-/// Verifies a [`SnapshotConsistencyProof`] fail-closed before accepting a
-/// compacted room snapshot or pruning intermediate deltas.
-pub fn verify_snapshot_consistency(
+/// Lightweight signed snapshot transition header retained across blob GCs so
+/// offline devices behind by `>= 2` snapshot compactions can verify the
+/// continuous transition chain `R_0 -> R_1 -> ... -> R_k` before applying `R_k`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotTransitionHeader {
+    pub epoch: u64,
+    #[serde(deserialize_with = "deserialize_bytes32_or_hex")]
+    pub prev_state_root: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes32_or_hex")]
+    pub delta_merkle_root: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes32_or_hex")]
+    pub next_state_root: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes32_or_hex")]
+    pub snapshot_cid: [u8; 32],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_cids: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<SignedEnvelope>,
+}
+
+/// Outcome of verifying a snapshot or snapshot header chain against local state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotApplyStatus {
+    /// Snapshot transitions cleanly from local state (directly or via `steps_verified` chain links).
+    Advance { steps_verified: usize },
+    /// Snapshot `next_state_root` already matches local state root (idempotent replay).
+    AlreadyApplied,
+}
+
+fn deserialize_bytes32_or_hex<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::String(s) => decode_hex_32(s.strip_prefix("sha256:").unwrap_or(&s))
+            .map_err(|_| serde::de::Error::custom("invalid 32-byte hex digest")),
+        Value::Array(items) => {
+            if items.len() != 32 {
+                return Err(serde::de::Error::custom("expected 32 bytes"));
+            }
+            let mut out = [0_u8; 32];
+            for (idx, item) in items.iter().enumerate() {
+                let b = item
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| serde::de::Error::custom("expected byte 0..=255"))?;
+                out[idx] = b;
+            }
+            Ok(out)
+        }
+        _ => Err(serde::de::Error::custom(
+            "expected 32-byte array or 64-char hex string",
+        )),
+    }
+}
+
+fn verify_snapshot_envelope_binding(
+    envelope: &SignedEnvelope,
+    prev_state_root: &[u8; 32],
+    delta_merkle_root: &[u8; 32],
+    next_state_root: &[u8; 32],
+    snapshot_cid: &[u8; 32],
+    resolver: &KeyResolver<'_>,
+    min_signers: usize,
+) -> Result<(), Error> {
+    if envelope.domain != ENVELOPE_DOMAIN_SNAPSHOT
+        && envelope.domain != ENVELOPE_DOMAIN_SNAPSHOT_LEGACY
+    {
+        return Err(validation(ErrorCode::UnknownProfile));
+    }
+    verify_signed_envelope(envelope, resolver, min_signers)?;
+    let prev_hex = encode_hex(prev_state_root);
+    let delta_hex = encode_hex(delta_merkle_root);
+    let next_hex = encode_hex(next_state_root);
+    let cid_hex = encode_hex(snapshot_cid);
+    let core_obj = envelope
+        .core
+        .as_object()
+        .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+    let matches = core_obj.get("prevStateRoot").and_then(Value::as_str) == Some(prev_hex.as_str())
+        && core_obj.get("deltaMerkleRoot").and_then(Value::as_str) == Some(delta_hex.as_str())
+        && core_obj.get("nextStateRoot").and_then(Value::as_str) == Some(next_hex.as_str())
+        && core_obj.get("snapshotCid").and_then(Value::as_str) == Some(cid_hex.as_str());
+    if !matches {
+        return Err(validation(ErrorCode::ContentIdentityMismatch));
+    }
+    Ok(())
+}
+
+fn verify_snapshot_proof_integrity(
     proof: &SnapshotConsistencyProof,
-    expected_prev_root: &[u8; 32],
     key_resolver: Option<&KeyResolver<'_>>,
     min_signers: usize,
 ) -> Result<(), Error> {
-    if proof.prev_state_root != *expected_prev_root {
-        return Err(validation(ErrorCode::StateRollback));
-    }
     let computed_delta_root = compute_merkle_root(&proof.delta_cids);
     if computed_delta_root != proof.delta_merkle_root {
         return Err(validation(ErrorCode::DigestMismatch));
@@ -2021,31 +2402,181 @@ pub fn verify_snapshot_consistency(
         return Err(validation(ErrorCode::DigestMismatch));
     }
     if let Some(resolver) = key_resolver {
-        let Some(envelope) = &proof.envelope else {
+        if min_signers > 0 || proof.envelope.is_some() {
+            let Some(envelope) = &proof.envelope else {
+                return Err(Error::terminal(
+                    ErrorCode::AuthorizationFailed,
+                    Stage::Validation,
+                ));
+            };
+            verify_snapshot_envelope_binding(
+                envelope,
+                &proof.prev_state_root,
+                &proof.delta_merkle_root,
+                &proof.next_state_root,
+                &proof.snapshot_cid,
+                resolver,
+                min_signers.max(1),
+            )?;
+        }
+    } else if min_signers > 0 {
+        return Err(Error::terminal(
+            ErrorCode::AuthorizationFailed,
+            Stage::Validation,
+        ));
+    }
+    Ok(())
+}
+
+/// Parses a `pactium_proof_json` payload into its [`SnapshotConsistencyProof`]
+/// plus any optional `"headerChain"` of [`SnapshotTransitionHeader`]s attached
+/// by the station for multi-compaction catch-up.
+pub fn parse_snapshot_proof_with_chain(
+    proof_json: &[u8],
+) -> Result<(SnapshotConsistencyProof, Vec<SnapshotTransitionHeader>), Error> {
+    let val: Value = serde_json::from_slice(proof_json)
+        .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    let proof: SnapshotConsistencyProof = serde_json::from_value(val.clone())
+        .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    let chain = match val.get("headerChain") {
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let hdr: SnapshotTransitionHeader = serde_json::from_value(item.clone())
+                    .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+                out.push(hdr);
+            }
+            out
+        }
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => return Err(validation(ErrorCode::InvalidRepresentation)),
+    };
+    Ok((proof, chain))
+}
+
+/// Verifies a [`SnapshotConsistencyProof`] fail-closed before accepting a
+/// compacted room snapshot or pruning intermediate deltas.
+///
+/// Idempotently accepts an already-applied snapshot where
+/// `proof.next_state_root == *expected_prev_root` after verifying full proof
+/// integrity and quorum signatures.
+pub fn verify_snapshot_consistency(
+    proof: &SnapshotConsistencyProof,
+    expected_prev_root: &[u8; 32],
+    key_resolver: Option<&KeyResolver<'_>>,
+    min_signers: usize,
+) -> Result<(), Error> {
+    verify_snapshot_proof_integrity(proof, key_resolver, min_signers)?;
+    if proof.prev_state_root == *expected_prev_root || proof.next_state_root == *expected_prev_root
+    {
+        return Ok(());
+    }
+    Err(validation(ErrorCode::StateRollback))
+}
+
+/// Verifies either a direct snapshot transition, an idempotent replay, or a
+/// continuous signed [`SnapshotTransitionHeader`] chain (`R_0 -> R_1 -> ... -> R_k`)
+/// linking `local_state_root` to `target_proof`.
+pub fn verify_snapshot_header_chain(
+    headers: &[SnapshotTransitionHeader],
+    target_proof: &SnapshotConsistencyProof,
+    local_state_root: &[u8; 32],
+    key_resolver: Option<&KeyResolver<'_>>,
+    min_signers: usize,
+) -> Result<SnapshotApplyStatus, Error> {
+    verify_snapshot_proof_integrity(target_proof, key_resolver, min_signers)?;
+
+    if target_proof.next_state_root == *local_state_root {
+        return Ok(SnapshotApplyStatus::AlreadyApplied);
+    }
+    if target_proof.prev_state_root == *local_state_root {
+        return Ok(SnapshotApplyStatus::Advance { steps_verified: 1 });
+    }
+    if headers.is_empty() {
+        return Err(validation(ErrorCode::StateRollback));
+    }
+
+    // Locate where `local_state_root` enters the header chain.
+    let start_idx = if let Some(idx) = headers
+        .iter()
+        .position(|h| h.prev_state_root == *local_state_root)
+    {
+        idx
+    } else if let Some(idx) = headers
+        .iter()
+        .position(|h| h.next_state_root == *local_state_root)
+    {
+        idx + 1
+    } else {
+        return Err(validation(ErrorCode::StateRollback));
+    };
+
+    let mut cursor = *local_state_root;
+    let mut steps = 0_usize;
+    for header in &headers[start_idx..] {
+        if header.prev_state_root != cursor {
+            return Err(validation(ErrorCode::StateRollback));
+        }
+        if !header.delta_cids.is_empty()
+            && compute_merkle_root(&header.delta_cids) != header.delta_merkle_root
+        {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+        let expected_next = compute_next_state_root(
+            &header.prev_state_root,
+            &header.delta_merkle_root,
+            &header.snapshot_cid,
+        );
+        if expected_next != header.next_state_root {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+        if let Some(resolver) = key_resolver {
+            if min_signers > 0 || header.envelope.is_some() {
+                let Some(envelope) = &header.envelope else {
+                    return Err(Error::terminal(
+                        ErrorCode::AuthorizationFailed,
+                        Stage::Validation,
+                    ));
+                };
+                verify_snapshot_envelope_binding(
+                    envelope,
+                    &header.prev_state_root,
+                    &header.delta_merkle_root,
+                    &header.next_state_root,
+                    &header.snapshot_cid,
+                    resolver,
+                    min_signers.max(1),
+                )?;
+            }
+        } else if min_signers > 0 {
             return Err(Error::terminal(
                 ErrorCode::AuthorizationFailed,
                 Stage::Validation,
             ));
-        };
-        verify_signed_envelope(envelope, resolver, min_signers)?;
-        let prev_hex = encode_hex(&proof.prev_state_root);
-        let delta_hex = encode_hex(&proof.delta_merkle_root);
-        let next_hex = encode_hex(&proof.next_state_root);
-        let cid_hex = encode_hex(&proof.snapshot_cid);
-        let core_obj = envelope
-            .core
-            .as_object()
-            .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
-        let matches = core_obj.get("prevStateRoot").and_then(Value::as_str)
-            == Some(prev_hex.as_str())
-            && core_obj.get("deltaMerkleRoot").and_then(Value::as_str) == Some(delta_hex.as_str())
-            && core_obj.get("nextStateRoot").and_then(Value::as_str) == Some(next_hex.as_str())
-            && core_obj.get("snapshotCid").and_then(Value::as_str) == Some(cid_hex.as_str());
-        if !matches {
-            return Err(validation(ErrorCode::ContentIdentityMismatch));
+        }
+        cursor = header.next_state_root;
+        steps += 1;
+        if cursor == target_proof.prev_state_root {
+            return Ok(SnapshotApplyStatus::Advance {
+                steps_verified: steps + 1,
+            });
+        }
+        if cursor == target_proof.next_state_root
+            && header.prev_state_root == target_proof.prev_state_root
+            && header.snapshot_cid == target_proof.snapshot_cid
+        {
+            return Ok(SnapshotApplyStatus::Advance {
+                steps_verified: steps,
+            });
         }
     }
-    Ok(())
+
+    if cursor == target_proof.prev_state_root {
+        return Ok(SnapshotApplyStatus::Advance {
+            steps_verified: steps + 1,
+        });
+    }
+    Err(validation(ErrorCode::StateRollback))
 }
 
 // ============================================================================

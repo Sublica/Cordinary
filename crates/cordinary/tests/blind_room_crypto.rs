@@ -260,6 +260,7 @@ fn cordinary_room_v1_wire_frames_roundtrip_and_reject_malformed() {
             state_root: Some([5; 32]),
             failure_class: None,
             retry_after_ms: None,
+            delivery_sequence: Some(42),
         },
         RoomStationFrame::Result {
             request_id: 8,
@@ -268,6 +269,7 @@ fn cordinary_room_v1_wire_frames_roundtrip_and_reject_malformed() {
             state_root: None,
             failure_class: Some(RoomFailureClass::InvalidBlindToken),
             retry_after_ms: None,
+            delivery_sequence: None,
         },
         RoomStationFrame::Event {
             delivery_sequence: 1,
@@ -292,6 +294,7 @@ fn cordinary_room_v1_wire_frames_roundtrip_and_reject_malformed() {
             request_id: 8,
             head_hashes: vec![[13; 32]],
             state_root: [14; 32],
+            has_more: true,
         },
     ];
     for frame in station_frames {
@@ -310,4 +313,267 @@ fn cordinary_room_v1_wire_frames_roundtrip_and_reject_malformed() {
     .unwrap();
     bad.push(0x00);
     assert!(RoomClientFrame::decode(&bad).is_err());
+}
+
+#[test]
+fn epoch_transition_quorum_64_cap_header_chain_and_parent_canonicalization() {
+    use cordinary::blind_room::EpochKeyBundle;
+    use cordinary::pactium::{
+        ENVELOPE_DOMAIN_SNAPSHOT, EpochTransitionPayload, EpochTransitionQuorumPolicy,
+        EpochTransitionQuorumSigner, MAX_ENVELOPE_SIGNATURES, PactiumBlindCommit,
+        RoomConfigPayload, SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotTransitionHeader,
+        compute_merkle_root, encode_hex, parse_snapshot_proof_with_chain, protocol_hash,
+        sign_envelope, sign_epoch_transition_envelope, sign_room_config_envelope,
+        verify_epoch_transition_envelope, verify_room_config_envelope, verify_signed_envelope,
+        verify_snapshot_consistency, verify_snapshot_header_chain,
+    };
+
+    assert_eq!(MAX_ENVELOPE_SIGNATURES, 64);
+
+    // 1. 5-of-7 ML-DSA-87 quorum signature succeeds (previously blocked by cap=4).
+    let seeds: Vec<[u8; 32]> = (1_u8..=7).map(|i| [i + 40; 32]).collect();
+    let pubs: Vec<Vec<u8>> = seeds
+        .iter()
+        .map(|s| RustCryptoProvider.ml_dsa_87_public(s))
+        .collect();
+    let key_ids: Vec<String> = (1..=7).map(|i| format!("member-{i}")).collect();
+    let signer_refs: Vec<(&str, &[u8; 32])> =
+        (0..5).map(|i| (key_ids[i].as_str(), &seeds[i])).collect();
+    let resolver = |kid: &str| {
+        key_ids
+            .iter()
+            .position(|k| k == kid)
+            .map(|idx| pubs[idx].clone())
+    };
+
+    let quorum_env = sign_envelope(
+        ENVELOPE_DOMAIN_SNAPSHOT,
+        serde_json::json!({"ok": true}),
+        &signer_refs,
+    )
+    .expect("5-signer envelope must sign");
+    let verified = verify_signed_envelope(&quorum_env, &resolver, 5)
+        .expect("5-of-7 quorum envelope must verify");
+    assert_eq!(verified.len(), 5);
+
+    // 2. Canonical parent sorting & deduplication inside seal_room_event.
+    let alice = make_member(1, MemberRole::StateAuthority);
+    let bob = make_member(2, MemberRole::Member);
+    let room_id = [0xab; 32];
+    let (epoch0, wrapped0) = EpochTreeState::create_genesis(
+        room_id,
+        vec![alice.key.clone(), bob.key.clone()],
+        &[0x12; 32],
+    )
+    .unwrap();
+    let hi = [0xee; 32];
+    let lo = [0x11; 32];
+    let sealed = seal_room_event(
+        &epoch0,
+        [5; 16],
+        &[hi, lo, hi],
+        b"canonical-parent-order",
+        &[0x33; 32],
+        [1; 12],
+        [2; 12],
+    )
+    .unwrap();
+    assert_eq!(sealed.parent_hashes, vec![lo, hi]);
+    assert_eq!(
+        open_room_event(&epoch0, &sealed).unwrap(),
+        b"canonical-parent-order"
+    );
+
+    // 3. EpochKeyBundle round-trip & epoch-transition envelope verification.
+    let bundle0 = EpochKeyBundle::from_epoch_state(&epoch0, &wrapped0);
+    let unwrapped_bob = bundle0
+        .unwrap_for_recipient(&bob.endpoint_id, &bob.x25519_secret, &bob.ml_kem_seed)
+        .expect("bob unwraps epoch 0 bundle");
+    assert_eq!(unwrapped_bob.tree_root_digest, epoch0.tree_root_digest);
+
+    let (epoch1, wrapped1) = epoch0
+        .rotate_epoch(vec![alice.key.clone()], &[0x77; 32])
+        .unwrap();
+    let bundle1 = EpochKeyBundle::from_epoch_state(&epoch1, &wrapped1);
+    assert!(
+        bundle1
+            .unwrap_for_recipient(&bob.endpoint_id, &bob.x25519_secret, &bob.ml_kem_seed)
+            .is_err(),
+        "revoked member must not unwrap rotated EpochKeyBundle"
+    );
+
+    let next_policy = EpochTransitionQuorumPolicy {
+        min_signers: 1,
+        eligible_signers: vec![EpochTransitionQuorumSigner {
+            key_id: "member-1".to_owned(),
+            pubkey_hex: encode_hex(&pubs[0]),
+            roles: vec!["state_authority".to_owned()],
+        }],
+    };
+    let transition_payload = EpochTransitionPayload {
+        room_id: encode_hex(&room_id),
+        prev_epoch: 0,
+        next_epoch: 1,
+        next_write_token_key_hex: encode_hex(epoch1.write_token_key()),
+        next_tree_root_hex: Some(encode_hex(&epoch1.tree_root_digest)),
+        next_quorum_policy: Some(next_policy.clone()),
+        key_bundle_cid: None,
+        payload_cid: None,
+        parent_hashes: None,
+    };
+    let transition_env = sign_epoch_transition_envelope(
+        &transition_payload,
+        &[("member-1", &seeds[0]), ("member-2", &seeds[1])],
+    )
+    .expect("sign epoch transition");
+    let transition_json = serde_json::to_value(&transition_env).unwrap();
+    let verified_transition =
+        verify_epoch_transition_envelope(&transition_json, &room_id, 0, &resolver, 2)
+            .expect("verify epoch transition");
+    assert_eq!(verified_transition, transition_payload);
+    // Reject wrong prev_epoch (replay or jump).
+    assert!(verify_epoch_transition_envelope(&transition_json, &room_id, 1, &resolver, 2).is_err());
+
+    let cfg_payload = RoomConfigPayload {
+        room_id: encode_hex(&room_id),
+        prev_epoch: 0,
+        next_epoch: 1,
+        write_token_key_hex: encode_hex(epoch1.write_token_key()),
+        quorum_policy: next_policy,
+        state_root_hex: None,
+    };
+    let cfg_env = sign_room_config_envelope(&cfg_payload, &[("member-1", &seeds[0])]).unwrap();
+    let cfg_json = serde_json::to_value(&cfg_env).unwrap();
+    assert_eq!(
+        verify_room_config_envelope(&cfg_json, &room_id, Some(0), &resolver, 1).unwrap(),
+        cfg_payload
+    );
+
+    // 4. Multi-snapshot header chain (R_0 -> R_1 -> R_2) & idempotent replay.
+    let r0 = [0x00; 32];
+    let d1 = vec![[0x10; 32]];
+    let s1 = seal_room_snapshot(
+        &epoch0,
+        [1; 16],
+        r0,
+        &d1,
+        b"s1",
+        &[0xa1; 32],
+        [1; 12],
+        [2; 12],
+    )
+    .unwrap();
+    let e1 = sign_envelope(
+        ENVELOPE_DOMAIN_SNAPSHOT,
+        serde_json::json!({
+            "prevStateRoot": encode_hex(&s1.prev_state_root),
+            "deltaMerkleRoot": encode_hex(&s1.delta_merkle_root),
+            "nextStateRoot": encode_hex(&s1.next_state_root),
+            "snapshotCid": encode_hex(&s1.snapshot_cid),
+        }),
+        &[("member-1", &seeds[0])],
+    )
+    .unwrap();
+    let h1 = SnapshotTransitionHeader {
+        epoch: 0,
+        prev_state_root: s1.prev_state_root,
+        delta_merkle_root: s1.delta_merkle_root,
+        next_state_root: s1.next_state_root,
+        snapshot_cid: s1.snapshot_cid,
+        delta_cids: d1.clone(),
+        envelope: Some(e1),
+    };
+
+    let d2 = vec![[0x20; 32]];
+    let s2 = seal_room_snapshot(
+        &epoch0,
+        [2; 16],
+        s1.next_state_root,
+        &d2,
+        b"s2",
+        &[0xa2; 32],
+        [3; 12],
+        [4; 12],
+    )
+    .unwrap();
+    let e2 = sign_envelope(
+        ENVELOPE_DOMAIN_SNAPSHOT,
+        serde_json::json!({
+            "prevStateRoot": encode_hex(&s2.prev_state_root),
+            "deltaMerkleRoot": encode_hex(&s2.delta_merkle_root),
+            "nextStateRoot": encode_hex(&s2.next_state_root),
+            "snapshotCid": encode_hex(&s2.snapshot_cid),
+        }),
+        &[("member-1", &seeds[0])],
+    )
+    .unwrap();
+    let p2 = SnapshotConsistencyProof {
+        prev_state_root: s2.prev_state_root,
+        delta_merkle_root: compute_merkle_root(&d2),
+        next_state_root: s2.next_state_root,
+        snapshot_cid: s2.snapshot_cid,
+        delta_cids: d2,
+        envelope: Some(e2),
+    };
+
+    // Device at R_0 advances across R_0 -> R_1 -> R_2 via header chain.
+    let status =
+        verify_snapshot_header_chain(std::slice::from_ref(&h1), &p2, &r0, Some(&resolver), 1)
+            .expect("chained snapshot must verify");
+    assert_eq!(status, SnapshotApplyStatus::Advance { steps_verified: 2 });
+
+    // Device already at R_2 accepts idempotently without StateRollback.
+    verify_snapshot_consistency(&p2, &s2.next_state_root, Some(&resolver), 1)
+        .expect("idempotent replay must succeed");
+    assert_eq!(
+        verify_snapshot_header_chain(
+            std::slice::from_ref(&h1),
+            &p2,
+            &s2.next_state_root,
+            Some(&resolver),
+            1
+        )
+        .unwrap(),
+        SnapshotApplyStatus::AlreadyApplied
+    );
+
+    // Wire JSON embedding `headerChain` round-trips through `parse_snapshot_proof_with_chain`.
+    let mut proof_val = serde_json::to_value(&p2).unwrap();
+    proof_val["headerChain"] = serde_json::to_value(&[h1]).unwrap();
+    let (parsed_p, parsed_chain) =
+        parse_snapshot_proof_with_chain(&serde_json::to_vec(&proof_val).unwrap()).unwrap();
+    assert_eq!(parsed_p, p2);
+    assert_eq!(parsed_chain.len(), 1);
+
+    // 5. All 11 added Pactium hash domains resolve to `pactium.v1.<domain>`.
+    let op_h = protocol_hash("operation.intent", &serde_json::json!({"x": 1})).unwrap();
+    let explicit_h =
+        protocol_hash("pactium.v1.operation.intent", &serde_json::json!({"x": 1})).unwrap();
+    assert_eq!(op_h, explicit_h);
+    let proj_h = protocol_hash("workspace.projection", &serde_json::json!({"y": 2})).unwrap();
+    let explicit_proj_h = protocol_hash(
+        "pactium.v1.workspace.projection",
+        &serde_json::json!({"y": 2}),
+    )
+    .unwrap();
+    assert_eq!(proj_h, explicit_proj_h);
+
+    // 6. PactiumBlindCommit preserves optional `envelope` across JSON round-trip.
+    let raw_commit = serde_json::json!({
+        "protocol": "pactium.v1",
+        "kind": "pactium.blind-commit",
+        "ledgerId": "room-1",
+        "epoch": 0,
+        "seq": 0,
+        "parentHashes": [],
+        "payloadCid": "cid:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "payloadBytes": 4,
+        "stateRoot": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "createdAt": "2026-06-15T12:00:00.000Z",
+        "commitId": "bc_00000000000000000000000000000000",
+        "commitHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "envelope": {"v": 1, "domain": "pactium.v1.blind-commit"}
+    });
+    let commit: PactiumBlindCommit = serde_json::from_value(raw_commit).unwrap();
+    assert!(commit.envelope.is_some());
 }

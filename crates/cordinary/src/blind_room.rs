@@ -8,6 +8,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::{
@@ -15,8 +16,9 @@ use crate::{
     error::{Error, ErrorCode, Stage},
     group::MemberRole,
     pactium::{
-        PactiumBlindWriteToken, compute_merkle_root, compute_next_state_root,
-        derive_pactium_blind_token, derive_pactium_epoch_auth_key, encode_hex,
+        PactiumBlindWriteToken, compute_merkle_root, compute_next_state_root, decode_base64,
+        decode_hex_32, derive_pactium_blind_token, derive_pactium_epoch_auth_key, encode_hex,
+        encode_standard_base64,
     },
     provider::{
         AeadProvider, AgreementProvider, DigestProvider, KdfProvider, ML_DSA_87_PUBLIC_KEY_BYTES,
@@ -152,6 +154,152 @@ impl fmt::Debug for WrappedEpochKey {
             .field("recipient_endpoint", &encode_hex(&self.recipient_endpoint))
             .field("wrapped_epoch_secret", &"[REDACTED]")
             .finish()
+    }
+}
+
+/// JSON-serializable wire representation of a [`WrappedEpochKey`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedEpochKeyWire {
+    pub recipient_endpoint_hex: String,
+    pub sender_x25519_public_hex: String,
+    pub ml_kem_ciphertext_b64: String,
+    pub nonce_hex: String,
+    pub wrapped_epoch_secret_b64: String,
+}
+
+impl WrappedEpochKey {
+    #[must_use]
+    pub fn to_wire(&self) -> WrappedEpochKeyWire {
+        WrappedEpochKeyWire {
+            recipient_endpoint_hex: encode_hex(&self.recipient_endpoint),
+            sender_x25519_public_hex: encode_hex(&self.sender_x25519_public),
+            ml_kem_ciphertext_b64: encode_standard_base64(&self.ml_kem_ciphertext),
+            nonce_hex: encode_hex(&self.nonce),
+            wrapped_epoch_secret_b64: encode_standard_base64(&self.wrapped_epoch_secret),
+        }
+    }
+
+    pub fn from_wire(wire: &WrappedEpochKeyWire) -> Result<Self, Error> {
+        let nonce_bytes = crate::pactium::decode_hex(&wire.nonce_hex)?;
+        let nonce: [u8; 12] = nonce_bytes
+            .try_into()
+            .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+        Ok(Self {
+            recipient_endpoint: decode_hex_32(&wire.recipient_endpoint_hex)?,
+            sender_x25519_public: decode_hex_32(&wire.sender_x25519_public_hex)?,
+            ml_kem_ciphertext: decode_base64(&wire.ml_kem_ciphertext_b64)?,
+            nonce,
+            wrapped_epoch_secret: decode_base64(&wire.wrapped_epoch_secret_b64)?,
+        })
+    }
+}
+
+/// Serializable member public key descriptor inside an [`EpochKeyBundle`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochBundleMemberWire {
+    pub endpoint_id_hex: String,
+    pub role: String,
+    pub x25519_public_hex: String,
+    pub ml_kem_768_public_b64: String,
+    pub ml_dsa_87_public_b64: String,
+}
+
+impl EpochBundleMemberWire {
+    #[must_use]
+    pub fn from_member(member: &RoomMemberKey) -> Self {
+        Self {
+            endpoint_id_hex: encode_hex(&member.endpoint_id),
+            role: match member.role {
+                MemberRole::StateAuthority => "state_authority".to_owned(),
+                MemberRole::Member => "member".to_owned(),
+            },
+            x25519_public_hex: encode_hex(&member.x25519_public),
+            ml_kem_768_public_b64: encode_standard_base64(&member.ml_kem_768_public),
+            ml_dsa_87_public_b64: encode_standard_base64(&member.ml_dsa_87_public),
+        }
+    }
+
+    pub fn to_member(&self) -> Result<RoomMemberKey, Error> {
+        let role = match self.role.as_str() {
+            "state_authority" | "owner" | "authority" => MemberRole::StateAuthority,
+            _ => MemberRole::Member,
+        };
+        let member = RoomMemberKey {
+            endpoint_id: decode_hex_32(&self.endpoint_id_hex)?,
+            role,
+            x25519_public: decode_hex_32(&self.x25519_public_hex)?,
+            ml_kem_768_public: decode_base64(&self.ml_kem_768_public_b64)?,
+            ml_dsa_87_public: decode_base64(&self.ml_dsa_87_public_b64)?,
+        };
+        member.validate()?;
+        Ok(member)
+    }
+}
+
+/// Multi-member epoch key distribution bundle carrying [`WrappedEpochKey`]s for
+/// every active member of an epoch (emitted during join/revoke rotation so no
+/// active peer is stranded across epoch transitions).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochKeyBundle {
+    pub room_id_hex: String,
+    pub epoch: u64,
+    pub tree_root_digest_hex: String,
+    pub members: Vec<EpochBundleMemberWire>,
+    pub wrapped_keys: Vec<WrappedEpochKeyWire>,
+}
+
+impl EpochKeyBundle {
+    #[must_use]
+    pub fn from_epoch_state(state: &EpochTreeState, wrapped: &[WrappedEpochKey]) -> Self {
+        Self {
+            room_id_hex: encode_hex(&state.room_id),
+            epoch: state.epoch,
+            tree_root_digest_hex: encode_hex(&state.tree_root_digest),
+            members: state
+                .members
+                .iter()
+                .map(EpochBundleMemberWire::from_member)
+                .collect(),
+            wrapped_keys: wrapped.iter().map(WrappedEpochKey::to_wire).collect(),
+        }
+    }
+
+    /// Unwraps this bundle for `recipient_endpoint`, verifying that the member
+    /// set matches `tree_root_digest_hex` before returning [`EpochTreeState`].
+    pub fn unwrap_for_recipient(
+        &self,
+        recipient_endpoint: &[u8; 32],
+        recipient_x25519_secret: &[u8; 32],
+        recipient_ml_kem_seed: &[u8; 64],
+    ) -> Result<EpochTreeState, Error> {
+        let room_id = decode_hex_32(&self.room_id_hex)?;
+        let expected_tree_root = decode_hex_32(&self.tree_root_digest_hex)?;
+        let mut members = Vec::with_capacity(self.members.len());
+        for m in &self.members {
+            members.push(m.to_member()?);
+        }
+        let recipient_hex = encode_hex(recipient_endpoint);
+        let wrapped_wire = self
+            .wrapped_keys
+            .iter()
+            .find(|w| w.recipient_endpoint_hex == recipient_hex)
+            .ok_or_else(|| Error::terminal(ErrorCode::AuthorizationFailed, Stage::Validation))?;
+        let wrapped = WrappedEpochKey::from_wire(wrapped_wire)?;
+        let state = EpochTreeState::join_from_wrapped(
+            room_id,
+            self.epoch,
+            members,
+            recipient_x25519_secret,
+            recipient_ml_kem_seed,
+            &wrapped,
+        )?;
+        if state.tree_root_digest != expected_tree_root {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+        Ok(state)
     }
 }
 
@@ -587,11 +735,14 @@ pub fn seal_room_event(
     if parent_hashes.len() > MAX_ROOM_PARENTS || plaintext.len() + 16 > MAX_ROOM_EVENT_BYTES {
         return Err(validation(ErrorCode::BoundExceeded));
     }
+    let mut canonical_parents = parent_hashes.to_vec();
+    canonical_parents.sort_unstable();
+    canonical_parents.dedup();
     let body_aad = event_body_aad(
         &epoch_state.room_id,
         epoch_state.epoch,
         &event_id,
-        parent_hashes,
+        &canonical_parents,
     );
     let ciphertext = RustCryptoProvider.seal(dek_entropy, &content_nonce, &body_aad, plaintext)?;
     let payload_cid = RustCryptoProvider.sha256(&ciphertext);
@@ -613,7 +764,7 @@ pub fn seal_room_event(
         room_id: epoch_state.room_id,
         epoch: epoch_state.epoch,
         event_id,
-        parent_hashes: parent_hashes.to_vec(),
+        parent_hashes: canonical_parents,
         payload_cid,
         dek_wrap_nonce,
         wrapped_dek,
@@ -1140,6 +1291,7 @@ pub enum RoomStationFrame {
         state_root: Option<[u8; 32]>,
         failure_class: Option<RoomFailureClass>,
         retry_after_ms: Option<u32>,
+        delivery_sequence: Option<u64>,
     },
     Event {
         delivery_sequence: u64,
@@ -1164,6 +1316,7 @@ pub enum RoomStationFrame {
         request_id: u32,
         head_hashes: Vec<[u8; 32]>,
         state_root: [u8; 32],
+        has_more: bool,
     },
 }
 
@@ -1392,6 +1545,7 @@ impl RoomStationFrame {
                 state_root,
                 failure_class,
                 retry_after_ms,
+                delivery_sequence,
             } => {
                 map.insert(0, CborValue::Unsigned(ROOM_FRAME_RESULT));
                 map.insert(1, CborValue::Unsigned(u64::from(*request_id)));
@@ -1407,6 +1561,9 @@ impl RoomStationFrame {
                 }
                 if let Some(ms) = retry_after_ms {
                     map.insert(6, CborValue::Unsigned(u64::from(*ms)));
+                }
+                if let Some(seq) = delivery_sequence {
+                    map.insert(7, CborValue::Unsigned(*seq));
                 }
             }
             Self::Event {
@@ -1473,6 +1630,7 @@ impl RoomStationFrame {
                 request_id,
                 head_hashes,
                 state_root,
+                has_more,
             } => {
                 if head_hashes.len() > MAX_ROOM_PARENTS {
                     return Err(validation(ErrorCode::BoundExceeded));
@@ -1489,6 +1647,7 @@ impl RoomStationFrame {
                     ),
                 );
                 map.insert(3, CborValue::Bytes(state_root.to_vec()));
+                map.insert(4, CborValue::Unsigned(u64::from(*has_more)));
             }
         }
         encoding::encode_at(&CborValue::Map(map), &ROOM_WIRE_LIMITS)
@@ -1507,7 +1666,7 @@ impl RoomStationFrame {
                 })
             }
             ROOM_FRAME_RESULT => {
-                require_allowed_keys(&map, &[0, 1, 2, 3, 4, 5, 6])?;
+                require_allowed_keys(&map, &[0, 1, 2, 3, 4, 5, 6, 7])?;
                 let request_id = bounded_unsigned(&map, 1, MAX_ROOM_REQUEST_ID)? as u32;
                 let outcome = RoomOutcome::from_u64(unsigned_value(&map, 2)?)?;
                 let event_hash = if map.contains_key(&3) {
@@ -1530,6 +1689,11 @@ impl RoomStationFrame {
                 } else {
                     None
                 };
+                let delivery_sequence = if map.contains_key(&7) {
+                    Some(unsigned_value(&map, 7)?)
+                } else {
+                    None
+                };
                 Ok(Self::Result {
                     request_id,
                     outcome,
@@ -1537,6 +1701,7 @@ impl RoomStationFrame {
                     state_root,
                     failure_class,
                     retry_after_ms,
+                    delivery_sequence,
                 })
             }
             ROOM_FRAME_EVENT => {
@@ -1582,11 +1747,17 @@ impl RoomStationFrame {
                 })
             }
             ROOM_FRAME_SYNC_DONE => {
-                require_keys(&map, &[0, 1, 2, 3])?;
+                require_allowed_keys(&map, &[0, 1, 2, 3, 4])?;
+                let has_more = if map.contains_key(&4) {
+                    bounded_unsigned(&map, 4, 1)? == 1
+                } else {
+                    false
+                };
                 Ok(Self::SyncDone {
                     request_id: bounded_unsigned(&map, 1, MAX_ROOM_REQUEST_ID)? as u32,
                     head_hashes: hash32_array(&map, 2, MAX_ROOM_PARENTS)?,
                     state_root: fixed_bytes(&map, 3, 32)?,
+                    has_more,
                 })
             }
             _ => Err(validation(ErrorCode::UnknownField)),

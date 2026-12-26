@@ -168,7 +168,6 @@ async fn spawn_blind_room_station(
                                 });
                                 (seq, ev_hash, new_root)
                             };
-                            let _ = seq;
                             let res = RoomStationFrame::Result {
                                 request_id,
                                 outcome: RoomOutcome::Accepted,
@@ -176,6 +175,7 @@ async fn spawn_blind_room_station(
                                 state_root: Some(new_root),
                                 failure_class: None,
                                 retry_after_ms: None,
+                                delivery_sequence: Some(seq),
                             }
                             .encode()
                             .unwrap();
@@ -261,6 +261,7 @@ async fn spawn_blind_room_station(
                                 request_id,
                                 head_hashes: heads,
                                 state_root: last_root,
+                                has_more,
                             }
                             .encode()
                             .unwrap();
@@ -297,6 +298,7 @@ async fn spawn_blind_room_station(
                                 state_root: Some(next_state_root),
                                 failure_class: None,
                                 retry_after_ms: None,
+                                delivery_sequence: None,
                             }
                             .encode()
                             .unwrap();
@@ -679,4 +681,174 @@ async fn blind_room_sync_all_drains_over_256_backlog_and_never_acks_before_verif
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+#[test]
+fn prepare_snapshot_does_not_mutate_until_committed_and_supports_header_chain_and_idempotency() {
+    use cordinary::pactium::{SnapshotApplyStatus, SnapshotTransitionHeader};
+    use cordinary_client::RoomInboundSnapshot;
+
+    let alice = make_party(21, MemberRole::StateAuthority);
+    let bob = make_party(22, MemberRole::Member);
+    let members = vec![alice.key.clone(), bob.key.clone()];
+    let room_id = [0x7e; 32];
+
+    let (alice_epoch, wrapped) =
+        EpochTreeState::create_genesis(room_id, members.clone(), &[0x31; 32]).unwrap();
+    let bob_epoch = EpochTreeState::join_from_wrapped(
+        room_id,
+        0,
+        members,
+        &bob.x25519_secret,
+        &bob.ml_kem_seed,
+        wrapped
+            .iter()
+            .find(|w| w.recipient_endpoint == bob.endpoint_id)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let mut alice_compactor = BlindRoomCompactor::new(alice_epoch.clone(), [0; 32]);
+    let mut bob_compactor = BlindRoomCompactor::new(bob_epoch, [0; 32]);
+
+    let ev0 = seal_room_event(
+        &alice_epoch,
+        [1; 16],
+        &[],
+        b"delta-0",
+        &[0x11; 32],
+        [1; 12],
+        [2; 12],
+    )
+    .unwrap();
+    let h0 = compute_dag_event_hash(0, 0, &[], &ev0.payload_cid);
+    alice_compactor
+        .admit_and_open_event(h0, 0, &ev0, h0, true)
+        .unwrap();
+
+    // A-P0-06: prepare_snapshot MUST NOT mutate current_state_root or pending_delta_cids!
+    let prep1 = alice_compactor
+        .prepare_snapshot(
+            [10; 16],
+            b"{\"v\":1}",
+            &[("alice", &alice.ml_dsa_seed)],
+            &[0x41; 32],
+            [3; 12],
+            [4; 12],
+        )
+        .unwrap();
+    assert_eq!(alice_compactor.current_state_root(), [0; 32]);
+    assert_eq!(alice_compactor.pending_delta_cids(), &[ev0.payload_cid]);
+
+    // Commit phase 2 advances root and clears ONLY covered deltas.
+    alice_compactor.commit_prepared_snapshot(&prep1).unwrap();
+    assert_eq!(
+        alice_compactor.current_state_root(),
+        prep1.snapshot.next_state_root
+    );
+    assert!(alice_compactor.pending_delta_cids().is_empty());
+
+    // Second compaction S2 (R_1 -> R_2) while Bob is still offline at R_0.
+    let ev1 = seal_room_event(
+        &alice_epoch,
+        [2; 16],
+        &[prep1.snapshot.snapshot_cid],
+        b"delta-1",
+        &[0x22; 32],
+        [5; 12],
+        [6; 12],
+    )
+    .unwrap();
+    let h1 = compute_dag_event_hash(0, 1, &[prep1.snapshot.snapshot_cid], &ev1.payload_cid);
+    alice_compactor
+        .admit_and_open_event(h1, 1, &ev1, h1, true)
+        .unwrap();
+    let prep2 = alice_compactor
+        .prepare_snapshot(
+            [11; 16],
+            b"{\"v\":2}",
+            &[("alice", &alice.ml_dsa_seed)],
+            &[0x42; 32],
+            [7; 12],
+            [8; 12],
+        )
+        .unwrap();
+    alice_compactor.commit_prepared_snapshot(&prep2).unwrap();
+
+    let resolver = |kid: &str| {
+        if kid == "alice" {
+            Some(alice.key.ml_dsa_87_public.clone())
+        } else {
+            None
+        }
+    };
+
+    // Build wire RoomInboundSnapshot for S2 carrying headerChain = [H1].
+    let hdr1 = SnapshotTransitionHeader {
+        epoch: prep1.snapshot.epoch,
+        prev_state_root: prep1.snapshot.prev_state_root,
+        delta_merkle_root: prep1.snapshot.delta_merkle_root,
+        next_state_root: prep1.snapshot.next_state_root,
+        snapshot_cid: prep1.snapshot.snapshot_cid,
+        delta_cids: prep1.proof.delta_cids.clone(),
+        envelope: prep1.proof.envelope.clone(),
+    };
+    let mut proof_json_val = serde_json::to_value(&prep2.proof).unwrap();
+    proof_json_val["headerChain"] = serde_json::to_value(&[hdr1]).unwrap();
+    let inbound_s2 = RoomInboundSnapshot {
+        epoch: prep2.snapshot.epoch,
+        prev_state_root: prep2.snapshot.prev_state_root,
+        delta_merkle_root: prep2.snapshot.delta_merkle_root,
+        next_state_root: prep2.snapshot.next_state_root,
+        snapshot_cid: prep2.snapshot.snapshot_cid,
+        encrypted_snapshot: prep2.snapshot.encode().unwrap(),
+        pactium_proof_json: serde_json::to_vec(&proof_json_val).unwrap(),
+    };
+
+    // Bob (at R_0, 2 compactions behind) advances cleanly to R_2 via headerChain!
+    let (plain, status) = bob_compactor
+        .verify_and_apply_inbound_snapshot(&inbound_s2, Some(&resolver), 1)
+        .expect("bob catches up 2 snapshots via header chain");
+    assert_eq!(plain, b"{\"v\":2}");
+    assert_eq!(status, SnapshotApplyStatus::Advance { steps_verified: 2 });
+    assert_eq!(
+        bob_compactor.current_state_root(),
+        prep2.snapshot.next_state_root
+    );
+
+    // Replaying S2 again is idempotent (AlreadyApplied, never StateRollback).
+    let (plain_again, status_again) = bob_compactor
+        .verify_and_apply_inbound_snapshot(&inbound_s2, Some(&resolver), 1)
+        .expect("replaying S2 must be idempotent");
+    assert_eq!(plain_again, b"{\"v\":2}");
+    assert_eq!(status_again, SnapshotApplyStatus::AlreadyApplied);
+}
+
+#[test]
+fn spool_two_phase_peek_preserves_packet_until_ack() {
+    use cordinary_client::{HandleToken, PacketSink, Spool, Verdict};
+
+    let tmp =
+        std::env::temp_dir().join(format!("cordinary-spool-two-phase-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut spool = Spool::open(&tmp).expect("open spool");
+    let handle = HandleToken::from_bytes([0x5a; 32]);
+    assert_eq!(spool.accept(7, handle, b"opaque-packet"), Verdict::Done);
+
+    let stored = spool.stored(handle).expect("list stored");
+    assert_eq!(stored.len(), 1);
+    let path = &stored[0].1;
+
+    // Phase 1: peek reads without removing the file.
+    let bytes = spool.peek(path).expect("peek");
+    assert_eq!(bytes, b"opaque-packet");
+    assert!(
+        path.exists(),
+        "peek MUST NOT delete spool file before persist"
+    );
+
+    // Phase 2: ack deletes after persist succeeds.
+    spool.ack(path, false).expect("ack");
+    assert!(!path.exists(), "ack MUST delete spool file after persist");
+    let _ = std::fs::remove_dir_all(&tmp);
 }

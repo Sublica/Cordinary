@@ -834,7 +834,7 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
         "responder" => {
             let mut drive = responder_drive(options)?;
             let custody = drive.custody_mut().clone();
-            let (received, refused) = read_spool(
+            let (received, refused, dispositions) = read_spool(
                 drive
                     .endpoint()
                     .map_err(|refusal| format!("endpoint: {refusal}"))?,
@@ -847,12 +847,13 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
             drive
                 .persist()
                 .map_err(|refusal| format!("persist: {refusal}"))?;
+            ack_spool(&spool, &dispositions)?;
             report(out, received, refused)
         }
         "initiator" => {
             let mut drive = initiator_drive(options)?;
             let custody = drive.custody_mut().clone();
-            let (received, refused) = read_spool(
+            let (received, refused, dispositions) = read_spool(
                 drive
                     .endpoint()
                     .map_err(|refusal| format!("endpoint: {refusal}"))?,
@@ -865,6 +866,7 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
             drive
                 .persist()
                 .map_err(|refusal| format!("persist: {refusal}"))?;
+            ack_spool(&spool, &dispositions)?;
             report(out, received, refused)
         }
         other => Err(format!("unknown --role {other}")),
@@ -876,6 +878,8 @@ fn report(out: &mut impl Write, received: usize, refused: usize) -> Result<(), S
         .map_err(|error| error.to_string())
 }
 
+type SpoolDispositions = Vec<(PathBuf, bool)>;
+
 fn read_spool<R, C, S>(
     endpoint: &mut cordinary::endpoint::Endpoint<R, RustCryptoProvider, C, S>,
     mut custody: FileCustody<RustCryptoProvider>,
@@ -883,7 +887,7 @@ fn read_spool<R, C, S>(
     stored: &[(u64, PathBuf)],
     sink_dir: Option<PathBuf>,
     out: &mut dyn Write,
-) -> Result<(usize, usize), String>
+) -> Result<(usize, usize, SpoolDispositions), String>
 where
     R: cordinary::endpoint::Role,
     C: cordinary::state::KeyCustody,
@@ -902,19 +906,25 @@ where
             })
     };
     let mut sink = EndpointSink::with_fresh(endpoint, PlaintextSink { dir: sink_dir, out }, fresh);
-    let mut marks = Vec::with_capacity(stored.len());
+    let mut dispositions = Vec::with_capacity(stored.len());
     for (seq, path) in stored {
-        let packet = std::fs::read(path).map_err(|error| format!("{path:?}: {error}"))?;
+        let packet = spool
+            .peek(path)
+            .map_err(|error| format!("{path:?}: {error}"))?;
         let refused_before = sink.refused().len();
         // `EndpointSink::accept` ignores the handle; a fixed placeholder
         // token keeps the call well-formed without drawing entropy.
         sink.accept(*seq, HandleToken::from_bytes([0_u8; 32]), &packet);
-        marks.push(sink.refused().len() > refused_before);
+        dispositions.push((path.clone(), sink.refused().len() > refused_before));
     }
-    for ((_, path), refused_file) in stored.iter().zip(marks.iter()) {
+    Ok((sink.received().len(), sink.refused().len(), dispositions))
+}
+
+fn ack_spool(spool: &Spool, dispositions: &[(PathBuf, bool)]) -> Result<(), String> {
+    for (path, refused_file) in dispositions {
         spool
-            .resolve(path, *refused_file)
+            .ack(path, *refused_file)
             .map_err(|error| format!("spool: {error}"))?;
     }
-    Ok((sink.received().len(), sink.refused().len()))
+    Ok(())
 }

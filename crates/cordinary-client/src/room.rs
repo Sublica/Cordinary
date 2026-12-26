@@ -1,7 +1,8 @@
 //! Async `cordinary.room.v1` blind-room carrier, Hash-DAG sync verifier,
 //! and local encrypted snapshot compactor for BadTower stations.
 
-use std::collections::HashMap;
+use core::fmt;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,20 +22,25 @@ use cordinary::blind_room::{
     seal_room_snapshot,
 };
 use cordinary::pactium::{
-    DagNode, DagVerdict, ForkReason, HashDagVerifier, KeyResolver, SnapshotConsistencyProof,
-    encode_hex, sign_envelope, verify_snapshot_consistency,
+    DagNode, DagVerdict, ENVELOPE_DOMAIN_SNAPSHOT, ForkReason, HashDagVerifier, KeyResolver,
+    SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotTransitionHeader, encode_hex,
+    parse_snapshot_proof_with_chain, sign_envelope, verify_snapshot_consistency,
+    verify_snapshot_header_chain,
 };
 
 const DEFAULT_MAX_INFLIGHT: usize = 16;
 const DEFAULT_KEEPALIVE_MS: u64 = 30_000;
-const SNAPSHOT_ENVELOPE_DOMAIN: &str = "pactium.snapshot.v1";
+const SNAPSHOT_ENVELOPE_DOMAIN: &str = ENVELOPE_DOMAIN_SNAPSHOT;
+const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 const INBOUND_CHANNEL_CAPACITY: usize = 4096;
 const MAX_SYNC_PAGE_LIMIT: u32 = 256;
 const MAX_SYNC_PAGES: usize = 1024;
+const MAX_SYNC_ALL_EVENTS: usize = 16_384;
+const MAX_SYNC_ALL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Transport configuration for connecting [`BlindRoomClient`] to a BadTower
 /// station's `cordinary.room.v1` endpoint.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RoomTransportConfig {
     pub station_url: String,
     pub bearer_token: String,
@@ -44,6 +50,20 @@ pub struct RoomTransportConfig {
     /// Must remain `false` in production (strict TLS 1.3). Only loopback
     /// `ws://127.0.0.1` / `ws://localhost` local test harnesses may opt in.
     pub allow_insecure_loopback: bool,
+}
+
+impl fmt::Debug for RoomTransportConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RoomTransportConfig")
+            .field("station_url", &self.station_url)
+            .field("bearer_token", &"[REDACTED]")
+            .field("extra_roots", &self.extra_roots)
+            .field("max_inflight", &self.max_inflight)
+            .field("keepalive", &self.keepalive)
+            .field("allow_insecure_loopback", &self.allow_insecure_loopback)
+            .finish()
+    }
 }
 
 impl RoomTransportConfig {
@@ -144,6 +164,7 @@ impl Clone for RoomError {
 pub struct AppendReceipt {
     pub event_hash: Option<[u8; 32]>,
     pub state_root: Option<[u8; 32]>,
+    pub delivery_sequence: Option<u64>,
 }
 
 /// Receipt returned by `ROOM_SYNC_DONE`.
@@ -151,6 +172,7 @@ pub struct AppendReceipt {
 pub struct SyncReceipt {
     pub head_hashes: Vec<[u8; 32]>,
     pub state_root: [u8; 32],
+    pub has_more: bool,
 }
 
 /// Unacknowledged batch of events and snapshots collected across one or more
@@ -164,10 +186,33 @@ pub struct SyncedRoomBatch {
     pub head_hashes: Vec<[u8; 32]>,
     pub state_root: [u8; 32],
     pub pages_fetched: usize,
+    pub has_more: bool,
+}
+
+/// Prepared snapshot proposal produced by [`BlindRoomCompactor::prepare_snapshot`].
+///
+/// Local compactor state is NOT mutated until the station accepts the snapshot
+/// and the caller invokes [`BlindRoomCompactor::commit_prepared_snapshot`] or
+/// [`BlindRoomCompactor::commit_snapshot_receipt`].
+#[derive(Clone, Eq, PartialEq)]
+pub struct PreparedRoomSnapshot {
+    pub snapshot: SealedRoomSnapshot,
+    pub proof: SnapshotConsistencyProof,
+    pub covered_delta_cids: Vec<[u8; 32]>,
+}
+
+impl fmt::Debug for PreparedRoomSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedRoomSnapshot")
+            .field("snapshot", &self.snapshot)
+            .field("covered_delta_count", &self.covered_delta_cids.len())
+            .finish()
+    }
 }
 
 /// One inbound encrypted room event delivered by the station.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct RoomInboundEvent {
     pub delivery_sequence: u64,
     pub event_hash: [u8; 32],
@@ -179,8 +224,21 @@ pub struct RoomInboundEvent {
     pub pactium_envelope_json: Option<Vec<u8>>,
 }
 
+impl fmt::Debug for RoomInboundEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RoomInboundEvent")
+            .field("delivery_sequence", &self.delivery_sequence)
+            .field("event_hash", &encode_hex(&self.event_hash))
+            .field("epoch", &self.epoch)
+            .field("payload_cid", &encode_hex(&self.payload_cid))
+            .field("encrypted_event", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// One inbound encrypted room snapshot delivered by the station.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct RoomInboundSnapshot {
     pub epoch: u64,
     pub prev_state_root: [u8; 32],
@@ -191,6 +249,18 @@ pub struct RoomInboundSnapshot {
     pub pactium_proof_json: Vec<u8>,
 }
 
+impl fmt::Debug for RoomInboundSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RoomInboundSnapshot")
+            .field("epoch", &self.epoch)
+            .field("next_state_root", &encode_hex(&self.next_state_root))
+            .field("snapshot_cid", &encode_hex(&self.snapshot_cid))
+            .field("encrypted_snapshot", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Inbound stream items emitted by [`BlindRoomClient::next_event`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RoomInbound {
@@ -199,7 +269,7 @@ pub enum RoomInbound {
 }
 
 /// One batch entry for concurrent sliding-window [`BlindRoomClient::append_batch`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PendingRoomAppend {
     pub epoch: u64,
     pub blind_token: [u8; 32],
@@ -209,12 +279,54 @@ pub struct PendingRoomAppend {
     pub pactium_envelope_json: Option<Vec<u8>>,
 }
 
+impl fmt::Debug for PendingRoomAppend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingRoomAppend")
+            .field("epoch", &self.epoch)
+            .field("blind_token", &"[REDACTED]")
+            .field("payload_cid", &encode_hex(&self.payload_cid))
+            .field("encrypted_event", &"[REDACTED]")
+            .finish()
+    }
+}
+
 enum PendingOutcome {
     Append(oneshot::Sender<Result<AppendReceipt, RoomError>>),
     Sync(oneshot::Sender<Result<SyncReceipt, RoomError>>),
 }
 
 type PendingMap = Mutex<HashMap<u32, PendingOutcome>>;
+
+struct PendingGuard {
+    pending: Arc<PendingMap>,
+    request_id: u32,
+    armed: bool,
+}
+
+impl PendingGuard {
+    fn new(pending: Arc<PendingMap>, request_id: u32) -> Self {
+        Self {
+            pending,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut guard) = self.pending.lock()
+        {
+            guard.remove(&self.request_id);
+        }
+    }
+}
 
 enum RoomWs {
     Tls(Box<tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>>),
@@ -251,7 +363,7 @@ impl RoomWs {
 
 /// High-performance multiplexed async client for `cordinary.room.v1` blind rooms.
 pub struct BlindRoomClient {
-    outbound: mpsc::UnboundedSender<Message>,
+    outbound: mpsc::Sender<Message>,
     inbound: mpsc::Receiver<Result<RoomInbound, RoomError>>,
     pending: Arc<PendingMap>,
     slots: Arc<Semaphore>,
@@ -334,7 +446,7 @@ impl BlindRoomClient {
             _ => return Err(RoomError::Protocol),
         };
 
-        let (outbound, outbound_rx) = mpsc::unbounded_channel();
+        let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CHANNEL_CAPACITY);
         let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
         let io_pending = Arc::clone(&pending);
@@ -411,17 +523,14 @@ impl BlindRoomClient {
             .await
             .map_err(|_| RoomError::Ambiguous)?;
         let request_id = self.next_request_id();
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .map_err(|_| RoomError::Protocol)?
-            .insert(request_id, PendingOutcome::Append(tx));
-
+        let mut parent_hashes = item.parent_hashes;
+        parent_hashes.sort_unstable();
+        parent_hashes.dedup();
         let encoded = RoomClientFrame::Append {
             request_id,
             epoch: item.epoch,
             blind_token: item.blind_token,
-            parent_hashes: item.parent_hashes,
+            parent_hashes,
             payload_cid: item.payload_cid,
             encrypted_event: item.encrypted_event,
             pactium_envelope_json: item.pactium_envelope_json,
@@ -429,14 +538,24 @@ impl BlindRoomClient {
         .encode()
         .map_err(RoomError::Crypto)?;
 
-        if self.outbound.send(Message::Binary(encoded.into())).is_err() {
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.remove(&request_id);
-            }
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| RoomError::Protocol)?
+            .insert(request_id, PendingOutcome::Append(tx));
+        let mut guard = PendingGuard::new(Arc::clone(&self.pending), request_id);
+
+        if self
+            .outbound
+            .send(Message::Binary(encoded.into()))
+            .await
+            .is_err()
+        {
             return Err(RoomError::Ambiguous);
         }
 
         let outcome = rx.await;
+        guard.disarm();
         drop(permit);
         match outcome {
             Ok(result) => result,
@@ -471,12 +590,6 @@ impl BlindRoomClient {
             .await
             .map_err(|_| RoomError::Ambiguous)?;
         let request_id = self.next_request_id();
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .map_err(|_| RoomError::Protocol)?
-            .insert(request_id, PendingOutcome::Sync(tx));
-
         let encoded = RoomClientFrame::SyncReq {
             request_id,
             known_heads,
@@ -486,14 +599,24 @@ impl BlindRoomClient {
         .encode()
         .map_err(RoomError::Crypto)?;
 
-        if self.outbound.send(Message::Binary(encoded.into())).is_err() {
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.remove(&request_id);
-            }
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| RoomError::Protocol)?
+            .insert(request_id, PendingOutcome::Sync(tx));
+        let mut guard = PendingGuard::new(Arc::clone(&self.pending), request_id);
+
+        if self
+            .outbound
+            .send(Message::Binary(encoded.into()))
+            .await
+            .is_err()
+        {
             return Err(RoomError::Ambiguous);
         }
 
         let outcome = rx.await;
+        guard.disarm();
         drop(permit);
         match outcome {
             Ok(result) => result,
@@ -515,11 +638,6 @@ impl BlindRoomClient {
             .await
             .map_err(|_| RoomError::Ambiguous)?;
         let request_id = self.next_request_id();
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .map_err(|_| RoomError::Protocol)?
-            .insert(request_id, PendingOutcome::Append(tx));
 
         let encrypted_snapshot = snapshot.encode().map_err(RoomError::Crypto)?;
         let pactium_proof_json = serde_json::to_vec(proof).map_err(|_| RoomError::Protocol)?;
@@ -539,19 +657,62 @@ impl BlindRoomClient {
         .encode()
         .map_err(RoomError::Crypto)?;
 
-        if self.outbound.send(Message::Binary(encoded.into())).is_err() {
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.remove(&request_id);
-            }
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| RoomError::Protocol)?
+            .insert(request_id, PendingOutcome::Append(tx));
+        let mut guard = PendingGuard::new(Arc::clone(&self.pending), request_id);
+
+        if self
+            .outbound
+            .send(Message::Binary(encoded.into()))
+            .await
+            .is_err()
+        {
             return Err(RoomError::Ambiguous);
         }
 
         let outcome = rx.await;
+        guard.disarm();
         drop(permit);
         match outcome {
             Ok(result) => result,
             Err(_) => Err(RoomError::Ambiguous),
         }
+    }
+
+    /// Two-phase snapshot compaction: prepares the snapshot without mutating
+    /// `compactor`, submits it to the station, and advances `compactor` ONLY
+    /// after the station acknowledges the commit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compact_and_commit_snapshot(
+        &self,
+        compactor: &mut BlindRoomCompactor,
+        snapshot_id: [u8; 16],
+        folded_plaintext: &[u8],
+        signer_seeds: &[(&str, &[u8; 32])],
+        dek_entropy: &[u8; 32],
+        dek_wrap_nonce: [u8; 12],
+        content_nonce: [u8; 12],
+    ) -> Result<(PreparedRoomSnapshot, AppendReceipt), RoomError> {
+        let prepared = compactor.prepare_snapshot(
+            snapshot_id,
+            folded_plaintext,
+            signer_seeds,
+            dek_entropy,
+            dek_wrap_nonce,
+            content_nonce,
+        )?;
+        let receipt = self
+            .commit_snapshot(compactor.epoch_state(), &prepared.snapshot, &prepared.proof)
+            .await?;
+        compactor.commit_snapshot_receipt(
+            &prepared.snapshot,
+            &prepared.covered_delta_cids,
+            &receipt,
+        )?;
+        Ok((prepared, receipt))
     }
 
     /// Receives the next inbound room event or snapshot frame without sending
@@ -598,12 +759,14 @@ impl BlindRoomClient {
             head_hashes: receipt.head_hashes,
             state_root: receipt.state_root,
             pages_fetched: 1,
+            has_more: receipt.has_more,
         })
     }
 
     /// Multi-page sync loop that drains >256-event room backlogs by advancing
-    /// `known_heads` to each page's returned frontier until fewer than
-    /// `page_limit` events are returned or the frontier reaches a fixed point.
+    /// `known_heads` to each page's returned frontier until `has_more` is false
+    /// and fewer than `page_limit` events are returned, or the memory budget is
+    /// reached (in which case `SyncedRoomBatch::has_more` is `true`).
     ///
     /// Never auto-ACKs any frame; callers must cryptographically verify and
     /// persist each event before ACKing.
@@ -617,29 +780,55 @@ impl BlindRoomClient {
         let mut current_heads = normalize_heads(initial_known_heads);
         let mut all_events = Vec::new();
         let mut all_snapshots = Vec::new();
-        let mut seen_hashes = std::collections::HashSet::new();
+        let mut seen_hashes = HashSet::new();
         let mut last_state_root = self.initial_state_root;
         let mut pages_fetched = 0usize;
+        let mut buffered_bytes = 0usize;
+        let mut remaining_more = false;
 
-        for _ in 0..MAX_SYNC_PAGES {
+        for page_idx in 0..MAX_SYNC_PAGES {
             let page = self
                 .sync_page(current_heads.clone(), from_epoch, effective_limit)
                 .await?;
             pages_fetched += 1;
             let page_event_count = page.events.len();
+            let mut new_in_page = 0usize;
             for ev in page.events {
                 if seen_hashes.insert(ev.event_hash) {
+                    buffered_bytes = buffered_bytes
+                        .saturating_add(ev.encrypted_event.len())
+                        .saturating_add(ev.pactium_envelope_json.as_ref().map_or(0, Vec::len));
                     all_events.push(ev);
+                    new_in_page += 1;
                 }
             }
-            all_snapshots.extend(page.snapshots);
+            for snap in page.snapshots {
+                buffered_bytes = buffered_bytes
+                    .saturating_add(snap.encrypted_snapshot.len())
+                    .saturating_add(snap.pactium_proof_json.len());
+                all_snapshots.push(snap);
+            }
             last_state_root = page.state_root;
             let next_heads = normalize_heads(page.head_hashes);
-            let done = page_event_count < effective_limit as usize
-                || next_heads.is_empty()
-                || next_heads == current_heads;
+
+            let budget_hit =
+                all_events.len() >= MAX_SYNC_ALL_EVENTS || buffered_bytes >= MAX_SYNC_ALL_BYTES;
+            let no_progress = new_in_page == 0 && next_heads == current_heads;
+            let done = if page.has_more {
+                no_progress
+            } else {
+                page_event_count < effective_limit as usize
+                    || next_heads.is_empty()
+                    || next_heads == current_heads
+            };
+
             current_heads = next_heads;
             if done {
+                remaining_more = false;
+                break;
+            }
+            if budget_hit || page_idx + 1 == MAX_SYNC_PAGES {
+                remaining_more = true;
                 break;
             }
         }
@@ -650,6 +839,7 @@ impl BlindRoomClient {
             head_hashes: current_heads,
             state_root: last_state_root,
             pages_fetched,
+            has_more: remaining_more,
         })
     }
 
@@ -680,9 +870,11 @@ impl BlindRoomClient {
         F: FnOnce(&[u8]) -> Result<(), RoomError>,
     {
         let sealed = SealedRoomEvent::decode(&event.encrypted_event).map_err(RoomError::Crypto)?;
+        let sealed_parents = normalize_heads(sealed.parent_hashes.clone());
+        let event_parents = normalize_heads(event.parent_hashes.clone());
         if sealed.payload_cid != event.payload_cid
             || sealed.epoch != event.epoch
-            || sealed.parent_hashes != event.parent_hashes
+            || sealed_parents != event_parents
         {
             return Err(RoomError::InvalidCommitment);
         }
@@ -707,6 +899,7 @@ impl BlindRoomClient {
             .map_err(RoomError::Crypto)?;
         self.outbound
             .send(Message::Binary(encoded.into()))
+            .await
             .map_err(|_| RoomError::Ambiguous)
     }
 
@@ -811,24 +1004,30 @@ impl BlindRoomCompactor {
         Ok(plaintext)
     }
 
-    /// Folds all pending decrypted room / visual-component deltas into a fresh
-    /// encrypted [`SealedRoomSnapshot`] and builds its Pactium
-    /// [`SnapshotConsistencyProof`] (optionally signed with ML-DSA-87 signers).
+    /// Phase 1 of two-phase snapshot compaction: folds all pending decrypted
+    /// deltas into a fresh encrypted [`SealedRoomSnapshot`] and its Pactium
+    /// [`SnapshotConsistencyProof`] **without mutating** `current_state_root`,
+    /// `pending_delta_cids`, or the local Hash-DAG.
+    ///
+    /// Call [`Self::commit_prepared_snapshot`] or
+    /// [`Self::commit_snapshot_receipt`] only after the station acknowledges
+    /// the snapshot commit.
     #[allow(clippy::too_many_arguments)]
-    pub fn compact_snapshot(
-        &mut self,
+    pub fn prepare_snapshot(
+        &self,
         snapshot_id: [u8; 16],
         folded_plaintext: &[u8],
         signer_seeds: &[(&str, &[u8; 32])],
         dek_entropy: &[u8; 32],
         dek_wrap_nonce: [u8; 12],
         content_nonce: [u8; 12],
-    ) -> Result<(SealedRoomSnapshot, SnapshotConsistencyProof), RoomError> {
+    ) -> Result<PreparedRoomSnapshot, RoomError> {
+        let covered_delta_cids = self.pending_delta_cids.clone();
         let snapshot = seal_room_snapshot(
             &self.epoch_state,
             snapshot_id,
             self.current_state_root,
-            &self.pending_delta_cids,
+            &covered_delta_cids,
             folded_plaintext,
             dek_entropy,
             dek_wrap_nonce,
@@ -859,24 +1058,106 @@ impl BlindRoomCompactor {
             delta_merkle_root: snapshot.delta_merkle_root,
             next_state_root: snapshot.next_state_root,
             snapshot_cid: snapshot.snapshot_cid,
-            delta_cids: self.pending_delta_cids.clone(),
+            delta_cids: covered_delta_cids.clone(),
             envelope,
         };
 
+        Ok(PreparedRoomSnapshot {
+            snapshot,
+            proof,
+            covered_delta_cids,
+        })
+    }
+
+    /// Phase 2 of two-phase snapshot compaction: advances `current_state_root`,
+    /// prunes only the `covered_delta_cids` folded into `prepared` (preserving
+    /// any concurrent deltas), and anchors the Hash-DAG checkpoint.
+    pub fn commit_prepared_snapshot(
+        &mut self,
+        prepared: &PreparedRoomSnapshot,
+    ) -> Result<(), RoomError> {
+        self.commit_snapshot_internal(&prepared.snapshot, &prepared.covered_delta_cids, 0)
+    }
+
+    /// Phase 2 of two-phase snapshot compaction given a station [`AppendReceipt`].
+    pub fn commit_snapshot_receipt(
+        &mut self,
+        snapshot: &SealedRoomSnapshot,
+        covered_delta_cids: &[[u8; 32]],
+        receipt: &AppendReceipt,
+    ) -> Result<(), RoomError> {
+        if let Some(root) = receipt.state_root
+            && root != snapshot.next_state_root
+        {
+            return Err(RoomError::InvalidCommitment);
+        }
+        self.commit_snapshot_internal(
+            snapshot,
+            covered_delta_cids,
+            receipt.delivery_sequence.unwrap_or(0),
+        )
+    }
+
+    fn commit_snapshot_internal(
+        &mut self,
+        snapshot: &SealedRoomSnapshot,
+        covered_delta_cids: &[[u8; 32]],
+        checkpoint_seq: u64,
+    ) -> Result<(), RoomError> {
+        if self.current_state_root == snapshot.next_state_root {
+            return Ok(());
+        }
+        if self.current_state_root != snapshot.prev_state_root {
+            return Err(RoomError::InvalidSnapshotProof(cordinary::Error::terminal(
+                cordinary::ErrorCode::StateRollback,
+                cordinary::Stage::Validation,
+            )));
+        }
         self.current_state_root = snapshot.next_state_root;
-        self.pending_delta_cids.clear();
+        prune_covered_deltas(&mut self.pending_delta_cids, covered_delta_cids);
         self.dag.anchor_checkpoint(
             snapshot.snapshot_cid,
             snapshot.next_state_root,
             snapshot.epoch,
-            0,
+            checkpoint_seq,
         );
-        Ok((snapshot, proof))
+        Ok(())
+    }
+
+    /// Prepares a fresh encrypted [`SealedRoomSnapshot`] and its Pactium
+    /// [`SnapshotConsistencyProof`] (optionally signed with ML-DSA-87 signers).
+    ///
+    /// Does NOT mutate `current_state_root` or clear `pending_delta_cids`;
+    /// call [`Self::commit_snapshot_receipt`] (or
+    /// [`BlindRoomClient::compact_and_commit_snapshot`]) once the station
+    /// accepts the snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_snapshot(
+        &mut self,
+        snapshot_id: [u8; 16],
+        folded_plaintext: &[u8],
+        signer_seeds: &[(&str, &[u8; 32])],
+        dek_entropy: &[u8; 32],
+        dek_wrap_nonce: [u8; 12],
+        content_nonce: [u8; 12],
+    ) -> Result<(SealedRoomSnapshot, SnapshotConsistencyProof), RoomError> {
+        let prepared = self.prepare_snapshot(
+            snapshot_id,
+            folded_plaintext,
+            signer_seeds,
+            dek_entropy,
+            dek_wrap_nonce,
+            content_nonce,
+        )?;
+        Ok((prepared.snapshot, prepared.proof))
     }
 
     /// Verifies a remote [`SealedRoomSnapshot`] and its Pactium
     /// [`SnapshotConsistencyProof`] fail-closed BEFORE decrypting, then opens
     /// the snapshot and advances local state.
+    ///
+    /// Idempotently opens and returns plaintext without rollback or state wipe
+    /// when `snapshot.next_state_root == self.current_state_root`.
     pub fn verify_and_apply_remote_snapshot(
         &mut self,
         snapshot: &SealedRoomSnapshot,
@@ -895,16 +1176,98 @@ impl BlindRoomCompactor {
             .map_err(RoomError::InvalidSnapshotProof)?;
         let plaintext =
             open_room_snapshot(&self.epoch_state, snapshot).map_err(RoomError::Crypto)?;
-        self.current_state_root = snapshot.next_state_root;
-        self.pending_delta_cids.clear();
-        self.dag.anchor_checkpoint(
-            snapshot.snapshot_cid,
-            snapshot.next_state_root,
-            snapshot.epoch,
-            0,
-        );
+        if self.current_state_root != snapshot.next_state_root {
+            self.current_state_root = snapshot.next_state_root;
+            prune_covered_deltas(&mut self.pending_delta_cids, &proof.delta_cids);
+            self.dag.anchor_checkpoint(
+                snapshot.snapshot_cid,
+                snapshot.next_state_root,
+                snapshot.epoch,
+                0,
+            );
+        }
         Ok(plaintext)
     }
+
+    /// Verifies a remote [`SealedRoomSnapshot`] against either a direct
+    /// transition, an idempotent replay, or a signed
+    /// [`SnapshotTransitionHeader`] chain (`R_0 -> R_1 -> ... -> R_k`) before
+    /// decrypting and advancing local state.
+    pub fn verify_and_apply_remote_snapshot_with_chain(
+        &mut self,
+        snapshot: &SealedRoomSnapshot,
+        proof: &SnapshotConsistencyProof,
+        header_chain: &[SnapshotTransitionHeader],
+        key_resolver: Option<&KeyResolver<'_>>,
+        min_signers: usize,
+    ) -> Result<(Vec<u8>, SnapshotApplyStatus), RoomError> {
+        if snapshot.prev_state_root != proof.prev_state_root
+            || snapshot.delta_merkle_root != proof.delta_merkle_root
+            || snapshot.next_state_root != proof.next_state_root
+            || snapshot.snapshot_cid != proof.snapshot_cid
+        {
+            return Err(RoomError::InvalidCommitment);
+        }
+        let status = verify_snapshot_header_chain(
+            header_chain,
+            proof,
+            &self.current_state_root,
+            key_resolver,
+            min_signers,
+        )
+        .map_err(RoomError::InvalidSnapshotProof)?;
+        let plaintext =
+            open_room_snapshot(&self.epoch_state, snapshot).map_err(RoomError::Crypto)?;
+        if matches!(status, SnapshotApplyStatus::Advance { .. }) {
+            self.current_state_root = snapshot.next_state_root;
+            prune_covered_deltas(&mut self.pending_delta_cids, &proof.delta_cids);
+            self.dag.anchor_checkpoint(
+                snapshot.snapshot_cid,
+                snapshot.next_state_root,
+                snapshot.epoch,
+                0,
+            );
+        }
+        Ok((plaintext, status))
+    }
+
+    /// Decodes a wire [`RoomInboundSnapshot`] (including any optional
+    /// `"headerChain"` embedded in `pactium_proof_json`), verifies the proof or
+    /// header chain fail-closed, opens the snapshot, and advances local state.
+    pub fn verify_and_apply_inbound_snapshot(
+        &mut self,
+        inbound: &RoomInboundSnapshot,
+        key_resolver: Option<&KeyResolver<'_>>,
+        min_signers: usize,
+    ) -> Result<(Vec<u8>, SnapshotApplyStatus), RoomError> {
+        let snapshot =
+            SealedRoomSnapshot::decode(&inbound.encrypted_snapshot).map_err(RoomError::Crypto)?;
+        if snapshot.epoch != inbound.epoch
+            || snapshot.prev_state_root != inbound.prev_state_root
+            || snapshot.delta_merkle_root != inbound.delta_merkle_root
+            || snapshot.next_state_root != inbound.next_state_root
+            || snapshot.snapshot_cid != inbound.snapshot_cid
+        {
+            return Err(RoomError::InvalidCommitment);
+        }
+        let (proof, chain) = parse_snapshot_proof_with_chain(&inbound.pactium_proof_json)
+            .map_err(RoomError::InvalidSnapshotProof)?;
+        self.verify_and_apply_remote_snapshot_with_chain(
+            &snapshot,
+            &proof,
+            &chain,
+            key_resolver,
+            min_signers,
+        )
+    }
+}
+
+fn prune_covered_deltas(pending: &mut Vec<[u8; 32]>, covered: &[[u8; 32]]) {
+    if covered.is_empty() {
+        return;
+    }
+    let covered_set: HashSet<[u8; 32]> = covered.iter().copied().collect();
+    pending.retain(|cid| !covered_set.contains(cid));
 }
 
 async fn read_room_frame(ws: &mut RoomWs) -> Result<RoomStationFrame, RoomError> {
@@ -922,7 +1285,7 @@ async fn read_room_frame(ws: &mut RoomWs) -> Result<RoomStationFrame, RoomError>
 
 async fn room_io_loop(
     mut ws: RoomWs,
-    mut outbound: mpsc::UnboundedReceiver<Message>,
+    mut outbound: mpsc::Receiver<Message>,
     inbound: mpsc::Sender<Result<RoomInbound, RoomError>>,
     pending: Arc<PendingMap>,
     keepalive: Duration,
@@ -942,10 +1305,15 @@ async fn room_io_loop(
                             state_root,
                             failure_class,
                             retry_after_ms,
+                            delivery_sequence,
                         }) => {
                             let slot = pending.lock().ok().and_then(|mut t| t.remove(&request_id));
                             let result = match outcome {
-                                RoomOutcome::Accepted => Ok(AppendReceipt { event_hash, state_root }),
+                                RoomOutcome::Accepted => Ok(AppendReceipt {
+                                    event_hash,
+                                    state_root,
+                                    delivery_sequence,
+                                }),
                                 RoomOutcome::Rejected => Err(RoomError::Rejected {
                                     failure: failure_class.unwrap_or(RoomFailureClass::InvalidRequest),
                                 }),
@@ -958,10 +1326,19 @@ async fn room_io_loop(
                                 let _ = tx.send(result);
                             }
                         }
-                        Ok(RoomStationFrame::SyncDone { request_id, head_hashes, state_root }) => {
+                        Ok(RoomStationFrame::SyncDone {
+                            request_id,
+                            head_hashes,
+                            state_root,
+                            has_more,
+                        }) => {
                             let slot = pending.lock().ok().and_then(|mut t| t.remove(&request_id));
                             if let Some(PendingOutcome::Sync(tx)) = slot {
-                                let _ = tx.send(Ok(SyncReceipt { head_hashes, state_root }));
+                                let _ = tx.send(Ok(SyncReceipt {
+                                    head_hashes,
+                                    state_root,
+                                    has_more,
+                                }));
                             }
                         }
                         Ok(RoomStationFrame::Event {

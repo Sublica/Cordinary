@@ -60,6 +60,18 @@ impl Spool {
         Ok(items)
     }
 
+    /// Phase 1 (peek/read): reads a stored spool packet without deleting or
+    /// moving it. Callers MUST persist endpoint state before calling [`Spool::ack`].
+    pub fn peek(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+
+    /// Phase 2 (ack/delete): marks one stored file consumed (delete) or refused
+    /// (`refused/`) ONLY after durable state persistence has succeeded.
+    pub fn ack(&self, path: &Path, refused: bool) -> std::io::Result<()> {
+        self.resolve(path, refused)
+    }
+
     /// Marks one stored file consumed (delete) or refused (`refused/`).
     pub fn resolve(&self, path: &Path, refused: bool) -> std::io::Result<()> {
         if refused {

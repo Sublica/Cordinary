@@ -83,8 +83,9 @@ pub use replacement_admission::{
     VerifiedReplacementAuthority,
 };
 pub use room::{
-    AppendReceipt, BlindRoomClient, BlindRoomCompactor, PendingRoomAppend, RoomError, RoomInbound,
-    RoomInboundEvent, RoomInboundSnapshot, RoomTransportConfig, SyncReceipt, SyncedRoomBatch,
+    AppendReceipt, BlindRoomClient, BlindRoomCompactor, PendingRoomAppend, PreparedRoomSnapshot,
+    RoomError, RoomInbound, RoomInboundEvent, RoomInboundSnapshot, RoomTransportConfig,
+    SyncReceipt, SyncedRoomBatch,
 };
 pub use runtime::{
     DrainReport, EndpointSink, FreshPrivate, LoopExit, NoFreshPrivate, PacketSink, PendingWork,
