@@ -564,3 +564,46 @@ fn pactium_v1_snapshot_proof_vectors_byte_exact() {
         "tampered nextLedgerHead disagreeing with signed checkpoint MUST be rejected"
     );
 }
+
+#[test]
+fn pactium_v1_snapshot_proof_ledger_anchored_vector_byte_exact() {
+    let doc = load_vector("snapshot-proof-ledger-anchored.json");
+    let env_doc = load_vector("signed-envelope.json");
+    let signers = load_trusted_signers(&env_doc);
+    let proof = &doc["snapshotProof"];
+    let expected_prev = doc["expectedPrevStateRoot"].as_str().unwrap();
+    assert_eq!(
+        proof["checkpoint"]["transitionHash"].as_str().unwrap(),
+        "sha256:1662a2c5862e7333d8f77a3997ef09f8a061a1831ff514eede023cd8d8ef8de4",
+        "golden vector transitionHash must match Pactium 11dc120"
+    );
+    let deltas: Vec<PactiumSnapshotDelta> =
+        serde_json::from_value(doc["deltas"].clone()).expect("parse deltas");
+    let mode = PactiumQuorumMode::Threshold { min_signers: 2 };
+    verify_pactium_snapshot_proof(proof, Some(expected_prev), Some(&deltas), &signers, &mode)
+        .expect("golden 15-field ledger-anchored SnapshotProof must verify");
+
+    for partial_field in [
+        "prevLedgerSize",
+        "prevLedgerRootHash",
+        "nextLedgerSize",
+        "nextLedgerRootHash",
+    ] {
+        let mut partial = proof.clone();
+        partial["checkpoint"]
+            .as_object_mut()
+            .unwrap()
+            .remove(partial_field);
+        assert!(
+            verify_pactium_snapshot_proof(
+                &partial,
+                Some(expected_prev),
+                Some(&deltas),
+                &signers,
+                &mode,
+            )
+            .is_err(),
+            "partial ledger-head checkpoint missing {partial_field} MUST fail closed"
+        );
+    }
+}

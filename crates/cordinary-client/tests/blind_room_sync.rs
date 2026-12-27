@@ -988,3 +988,50 @@ fn concurrent_event_recovers_across_snapshot_compaction_and_receipt_commit_is_st
         Err(RoomError::MissingParents(_))
     ));
 }
+
+#[test]
+fn blind_room_anchor_external_checkpoint_admits_post_snapshot_events() {
+    let alice = make_party(11, MemberRole::StateAuthority);
+    let bob = make_party(22, MemberRole::Member);
+    let room_id = [0x9a; 32];
+    let (epoch0, _) =
+        EpochTreeState::create_genesis(room_id, vec![alice.key, bob.key], &[0x44; 32]).unwrap();
+
+    let snapshot_cid = [0xab; 32];
+    let snap_state_root = [0xcd; 32];
+    let mut compactor = BlindRoomCompactor::new(epoch0.clone(), [0; 32]);
+    compactor.anchor_external_checkpoint(snapshot_cid, snap_state_root, 0, 0);
+    assert_eq!(compactor.current_state_root(), snap_state_root);
+
+    let ev_after = seal_room_event(
+        &epoch0,
+        [5; 16],
+        &[snapshot_cid],
+        b"post-snapshot-epoch-0",
+        &[0x55; 32],
+        [1; 12],
+        [2; 12],
+    )
+    .unwrap();
+    let h_after = compute_dag_event_hash(0, 1, &[snapshot_cid], &ev_after.payload_cid);
+    let opened = compactor
+        .admit_and_open_event(h_after, 1, &ev_after, snap_state_root, true)
+        .expect("event referencing anchored external snapshot_cid must verify");
+    assert_eq!(opened, b"post-snapshot-epoch-0");
+
+    let ev_orphan = seal_room_event(
+        &epoch0,
+        [6; 16],
+        &[[0xef; 32]],
+        b"orphan-event",
+        &[0x66; 32],
+        [3; 12],
+        [4; 12],
+    )
+    .unwrap();
+    let h_orphan = compute_dag_event_hash(0, 2, &[[0xef; 32]], &ev_orphan.payload_cid);
+    assert!(matches!(
+        compactor.admit_and_open_event(h_orphan, 2, &ev_orphan, snap_state_root, true),
+        Err(RoomError::MissingParents(_))
+    ));
+}
