@@ -140,6 +140,7 @@ pub struct EndpointSink<'a, R: Role, P, C, S, T, F = NoFreshPrivate> {
     endpoint: &'a mut Endpoint<R, P, C, S>,
     receiver: T,
     fresh: F,
+    defer_release: bool,
     received: Vec<PendingId>,
     refused: Vec<Error>,
 }
@@ -158,6 +159,7 @@ where
             endpoint,
             receiver,
             fresh: NoFreshPrivate,
+            defer_release: false,
             received: vec![],
             refused: vec![],
         }
@@ -180,9 +182,18 @@ where
             endpoint,
             receiver,
             fresh,
+            defer_release: false,
             received: vec![],
             refused: vec![],
         }
+    }
+
+    /// Defers `release_pending_plaintext` until after the caller durably
+    /// persists the endpoint checkpoint containing the pending items (`P0-07`).
+    #[must_use]
+    pub fn with_deferred_release(mut self) -> Self {
+        self.defer_release = true;
+        self
     }
 
     /// Records committed this pump, in claim order.
@@ -217,12 +228,14 @@ where
         match self.endpoint.receive_record(packet, self.fresh.next()) {
             Ok(pending) => {
                 self.received.push(pending);
-                // Release is the durable half of the commit: a failed release
-                // leaves the pending item for the next drain, and the station
-                // item still completes because the record was committed.
-                let _ = self
-                    .endpoint
-                    .release_pending_plaintext(pending, &mut self.receiver);
+                if !self.defer_release {
+                    // Release is the durable half of the commit: a failed release
+                    // leaves the pending item for the next drain, and the station
+                    // item still completes because the record was committed.
+                    let _ = self
+                        .endpoint
+                        .release_pending_plaintext(pending, &mut self.receiver);
+                }
                 Verdict::Done
             }
             Err(error) => {

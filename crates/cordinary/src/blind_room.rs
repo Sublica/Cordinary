@@ -1609,6 +1609,9 @@ impl RoomStationFrame {
                 map.insert(6, CborValue::Bytes(encrypted_event.clone()));
                 map.insert(7, CborValue::Bytes(state_root.to_vec()));
                 if let Some(env) = pactium_envelope_json {
+                    if env.is_empty() || env.len() > MAX_ROOM_ENVELOPE_BYTES {
+                        return Err(validation(ErrorCode::BoundExceeded));
+                    }
                     map.insert(8, CborValue::Bytes(env.clone()));
                 }
             }
@@ -1722,7 +1725,11 @@ impl RoomStationFrame {
                     return Err(validation(ErrorCode::BoundExceeded));
                 }
                 let pactium_envelope_json = if map.contains_key(&8) {
-                    Some(bytes_value(&map, 8)?)
+                    let env = bytes_value(&map, 8)?;
+                    if env.is_empty() || env.len() > MAX_ROOM_ENVELOPE_BYTES {
+                        return Err(validation(ErrorCode::BoundExceeded));
+                    }
+                    Some(env)
                 } else {
                     None
                 };

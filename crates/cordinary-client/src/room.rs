@@ -23,8 +23,8 @@ use cordinary::blind_room::{
 };
 use cordinary::pactium::{
     DagNode, DagVerdict, ENVELOPE_DOMAIN_SNAPSHOT, ForkReason, HashDagVerifier, KeyResolver,
-    SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotTransitionHeader, encode_hex,
-    parse_snapshot_compacted_anchors, parse_snapshot_proof_with_chain, sign_envelope,
+    SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotTransitionHeader, compute_merkle_root,
+    encode_hex, parse_snapshot_compacted_anchors, parse_snapshot_proof_with_chain, sign_envelope,
     verify_snapshot_consistency, verify_snapshot_header_chain,
 };
 
@@ -1144,6 +1144,9 @@ impl BlindRoomCompactor {
         checkpoint_seq: u64,
         compacted_anchors: &[[u8; 32]],
     ) -> Result<(), RoomError> {
+        if compute_merkle_root(covered_delta_cids) != snapshot.delta_merkle_root {
+            return Err(RoomError::InvalidCommitment);
+        }
         if self.current_state_root == snapshot.next_state_root {
             if !compacted_anchors.is_empty() {
                 self.dag.add_compacted_anchors(compacted_anchors);

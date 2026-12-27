@@ -610,16 +610,13 @@ fn finish(options: &Options, out: &mut impl Write) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Buffers released plaintexts in memory during spool reading so neither
-/// files nor stdout receive output before `drive.persist()` commits (`R2A-P0-06`).
+/// No-op sink passed to `EndpointSink::with_deferred_release()` during spool
+/// reading; real delivery runs only after pending plaintexts are checkpointed (`P0-07`).
 #[derive(Default)]
-struct BufferedPlaintextSink {
-    records: Vec<Vec<u8>>,
-}
+struct BufferedPlaintextSink;
 
 impl PlaintextReceiver for BufferedPlaintextSink {
-    fn release(&mut self, plaintext: &[u8]) -> Result<(), Error> {
-        self.records.push(plaintext.to_vec());
+    fn release(&mut self, _plaintext: &[u8]) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -848,7 +845,7 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
         "responder" => {
             let mut drive = responder_drive(options)?;
             let custody = drive.custody_mut().clone();
-            let (received, refused, dispositions, buffered) = read_spool(
+            let (pending_ids, refused, dispositions) = read_spool(
                 drive
                     .endpoint()
                     .map_err(|refusal| format!("endpoint: {refusal}"))?,
@@ -856,17 +853,30 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
                 &spool,
                 &stored,
             )?;
+            // P0-07: Persist pending plaintexts BEFORE releasing/settling them,
+            // then persist settlement BEFORE acknowledging/deleting spool files.
             drive
                 .persist()
                 .map_err(|refusal| format!("persist: {refusal}"))?;
-            flush_buffered_plaintexts(sink_dir, out, &buffered)?;
+            let received = pending_ids.len();
+            release_pending_batch(
+                drive
+                    .endpoint()
+                    .map_err(|refusal| format!("endpoint: {refusal}"))?,
+                &pending_ids,
+                sink_dir,
+                out,
+            )?;
+            drive
+                .persist()
+                .map_err(|refusal| format!("persist: {refusal}"))?;
             ack_spool(&spool, &dispositions)?;
             report(out, received, refused)
         }
         "initiator" => {
             let mut drive = initiator_drive(options)?;
             let custody = drive.custody_mut().clone();
-            let (received, refused, dispositions, buffered) = read_spool(
+            let (pending_ids, refused, dispositions) = read_spool(
                 drive
                     .endpoint()
                     .map_err(|refusal| format!("endpoint: {refusal}"))?,
@@ -877,7 +887,18 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
             drive
                 .persist()
                 .map_err(|refusal| format!("persist: {refusal}"))?;
-            flush_buffered_plaintexts(sink_dir, out, &buffered)?;
+            let received = pending_ids.len();
+            release_pending_batch(
+                drive
+                    .endpoint()
+                    .map_err(|refusal| format!("endpoint: {refusal}"))?,
+                &pending_ids,
+                sink_dir,
+                out,
+            )?;
+            drive
+                .persist()
+                .map_err(|refusal| format!("persist: {refusal}"))?;
             ack_spool(&spool, &dispositions)?;
             report(out, received, refused)
         }
@@ -891,7 +912,7 @@ fn report(out: &mut impl Write, received: usize, refused: usize) -> Result<(), S
 }
 
 type SpoolDispositions = Vec<(PathBuf, bool)>;
-type SpoolReadBatch = (usize, usize, SpoolDispositions, Vec<Vec<u8>>);
+type SpoolReadBatch = (Vec<cordinary::state::PendingId>, usize, SpoolDispositions);
 
 fn read_spool<R, C, S>(
     endpoint: &mut cordinary::endpoint::Endpoint<R, RustCryptoProvider, C, S>,
@@ -916,7 +937,8 @@ where
                 )
             })
     };
-    let mut sink = EndpointSink::with_fresh(endpoint, BufferedPlaintextSink::default(), fresh);
+    let mut sink =
+        EndpointSink::with_fresh(endpoint, BufferedPlaintextSink, fresh).with_deferred_release();
     let mut dispositions = Vec::with_capacity(stored.len());
     for (seq, path) in stored {
         let packet = spool
@@ -928,20 +950,26 @@ where
         sink.accept(*seq, HandleToken::from_bytes([0_u8; 32]), &packet);
         dispositions.push((path.clone(), sink.refused().len() > refused_before));
     }
-    let received_len = sink.received().len();
+    let pending_ids = sink.received().to_vec();
     let refused_len = sink.refused().len();
-    let buffered = sink.into_receiver().records;
-    Ok((received_len, refused_len, dispositions, buffered))
+    Ok((pending_ids, refused_len, dispositions))
 }
 
-fn flush_buffered_plaintexts(
+fn release_pending_batch<R, C, S>(
+    endpoint: &mut cordinary::endpoint::Endpoint<R, RustCryptoProvider, C, S>,
+    pending_ids: &[cordinary::state::PendingId],
     sink_dir: Option<PathBuf>,
     out: &mut dyn Write,
-    records: &[Vec<u8>],
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    R: cordinary::endpoint::Role,
+    C: cordinary::state::KeyCustody,
+    S: cordinary::state::AtomicState<cordinary::endpoint::EndpointState>,
+{
     let mut sink = PlaintextSink { dir: sink_dir, out };
-    for plaintext in records {
-        sink.release(plaintext)
+    for pending in pending_ids {
+        endpoint
+            .release_pending_plaintext(*pending, &mut sink)
             .map_err(|error| format!("plaintext output: {error}"))?;
     }
     Ok(())

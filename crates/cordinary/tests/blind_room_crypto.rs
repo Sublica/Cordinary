@@ -414,7 +414,9 @@ fn epoch_transition_quorum_64_cap_header_chain_and_parent_canonicalization() {
         room_id: encode_hex(&room_id),
         prev_epoch: 0,
         next_epoch: 1,
-        next_write_token_key_hex: encode_hex(epoch1.write_token_key()),
+        next_write_token_key_hash: cordinary::pactium::hash_write_token_key(
+            epoch1.write_token_key(),
+        ),
         next_tree_root_hex: Some(encode_hex(&epoch1.tree_root_digest)),
         next_quorum_policy: Some(next_policy.clone()),
         key_bundle_cid: None,
@@ -433,6 +435,25 @@ fn epoch_transition_quorum_64_cap_header_chain_and_parent_canonicalization() {
     assert_eq!(verified_transition, transition_payload);
     // Reject wrong prev_epoch (replay or jump).
     assert!(verify_epoch_transition_envelope(&transition_json, &room_id, 1, &resolver, 2).is_err());
+    // Reject any envelope leaking raw nextWriteTokenKeyHex (P0-01).
+    let leaked_core = serde_json::json!({
+        "roomId": encode_hex(&room_id),
+        "prevEpoch": 0,
+        "nextEpoch": 1,
+        "nextWriteTokenKeyHash": cordinary::pactium::hash_write_token_key(epoch1.write_token_key()),
+        "nextWriteTokenKeyHex": encode_hex(epoch1.write_token_key()),
+    });
+    let leaked_env = cordinary::pactium::sign_envelope(
+        cordinary::pactium::ENVELOPE_DOMAIN_EPOCH_TRANSITION,
+        leaked_core,
+        &[("member-1", &seeds[0]), ("member-2", &seeds[1])],
+    )
+    .unwrap();
+    let leaked_json = serde_json::to_value(&leaked_env).unwrap();
+    assert!(
+        verify_epoch_transition_envelope(&leaked_json, &room_id, 0, &resolver, 2).is_err(),
+        "epoch transition exposing raw nextWriteTokenKeyHex MUST be rejected"
+    );
 
     let cfg_payload = RoomConfigPayload {
         room_id: encode_hex(&room_id),

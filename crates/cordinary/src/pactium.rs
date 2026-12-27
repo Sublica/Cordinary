@@ -1129,15 +1129,34 @@ pub struct EpochTransitionQuorumPolicy {
     pub eligible_signers: Vec<EpochTransitionQuorumSigner>,
 }
 
+/// Computes the public SHA-256 commitment (`sha256:<64-hex>`) of a 32-byte
+/// epoch write-token HMAC key so public `pactium.v1.epoch-transition`
+/// envelopes never expose the raw secret key (`P0-01`).
+#[must_use]
+pub fn hash_write_token_key(key: &[u8; 32]) -> String {
+    format!("sha256:{}", encode_hex(&RustCryptoProvider.sha256(key)))
+}
+
+fn validate_write_token_key_hash(hash: &str) -> Result<[u8; 32], Error> {
+    let bytes = parse_sha256_prefixed(hash)?;
+    let zero_hash = RustCryptoProvider.sha256(&[0_u8; 32]);
+    if bytes == zero_hash {
+        return Err(validation(ErrorCode::InvalidRepresentation));
+    }
+    Ok(bytes)
+}
+
 /// Canonical payload for `pactium.v1.epoch-transition` signed by the
-/// `prev_epoch` quorum.
+/// `prev_epoch` quorum. Commits `next_write_token_key_hash` (never raw
+/// `next_write_token_key_hex`) so revoked peers and station bearers never
+/// recover the rotated epoch's write-auth key from public envelopes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EpochTransitionPayload {
     pub room_id: String,
     pub prev_epoch: u64,
     pub next_epoch: u64,
-    pub next_write_token_key_hex: String,
+    pub next_write_token_key_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_tree_root_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1280,7 +1299,7 @@ pub fn sign_epoch_transition_envelope(
     if payload.next_epoch != expected_next {
         return Err(validation(ErrorCode::InvalidTransition));
     }
-    validate_non_zero_hex32(&payload.next_write_token_key_hex)?;
+    validate_write_token_key_hash(&payload.next_write_token_key_hash)?;
     if let Some(tree_root) = &payload.next_tree_root_hex {
         decode_hex_32(tree_root)?;
     }
@@ -1294,8 +1313,9 @@ pub fn sign_epoch_transition_envelope(
 
 /// Verifies a `pactium.v1.epoch-transition` envelope (wrapped or flat) against
 /// the `prev_epoch` quorum policy, binding `room_id`, `prev_epoch`,
-/// `next_epoch == prev_epoch + 1`, non-zero `next_write_token_key_hex`, and
-/// optional rotated `next_quorum_policy`.
+/// `next_epoch == prev_epoch + 1`, non-zero `next_write_token_key_hash`, and
+/// optional rotated `next_quorum_policy`. Rejects any envelope exposing raw
+/// `nextWriteTokenKeyHex` / `writeTokenKeyHex` (`P0-01`).
 pub fn verify_epoch_transition_envelope(
     envelope_json: &Value,
     expected_room_id: &[u8; 32],
@@ -1309,6 +1329,12 @@ pub fn verify_epoch_transition_envelope(
         key_resolver,
         min_signers,
     )?;
+    if let Some(core_obj) = core.as_object()
+        && (core_obj.contains_key("nextWriteTokenKeyHex")
+            || core_obj.contains_key("writeTokenKeyHex"))
+    {
+        return Err(validation(ErrorCode::InvalidRepresentation));
+    }
     let payload: EpochTransitionPayload =
         serde_json::from_value(core).map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
     let expected_room_hex = encode_hex(expected_room_id);
@@ -1321,7 +1347,7 @@ pub fn verify_epoch_transition_envelope(
     {
         return Err(validation(ErrorCode::InvalidTransition));
     }
-    validate_non_zero_hex32(&payload.next_write_token_key_hex)?;
+    validate_write_token_key_hash(&payload.next_write_token_key_hash)?;
     if let Some(tree_root) = &payload.next_tree_root_hex {
         decode_hex_32(tree_root)?;
     }
