@@ -1143,3 +1143,203 @@ fn r4_p0_03_inbound_snapshot_rejects_forged_compacted_parent_anchors() {
     assert!(matches!(err, RoomError::InvalidSnapshotProof(_)));
     assert_eq!(bob_compactor.current_state_root(), [0; 32]);
 }
+
+#[test]
+fn r4_p0_03_rejects_unsigned_anchors_and_verifies_historical_epoch_policies() {
+    use cordinary::pactium::{
+        ENVELOPE_DOMAIN_SNAPSHOT, SnapshotApplyStatus, SnapshotConsistencyProof,
+        SnapshotEpochPolicy, SnapshotTransitionHeader, compute_merkle_root, encode_hex,
+        sign_envelope, verify_snapshot_compacted_anchors,
+    };
+    use cordinary_client::RoomInboundSnapshot;
+    use std::collections::BTreeMap;
+
+    let alice_e0 = make_party(71, MemberRole::StateAuthority);
+    let bob_e0 = make_party(72, MemberRole::Member);
+    let carol_e1 = make_party(73, MemberRole::StateAuthority);
+    let room_id = [0x9c; 32];
+    let (epoch0, _) = EpochTreeState::create_genesis(
+        room_id,
+        vec![alice_e0.key.clone(), bob_e0.key.clone()],
+        &[0x46; 32],
+    )
+    .unwrap();
+    let (epoch1, _) = EpochTreeState::create_genesis(
+        room_id,
+        vec![carol_e1.key.clone(), bob_e0.key.clone()],
+        &[0x47; 32],
+    )
+    .unwrap();
+    let mut epoch1_at_1 = epoch1;
+    epoch1_at_1.epoch = 1;
+
+    // 1. Unsigned compactedParentHashes must fail closed even if caller passes min_signers = 0.
+    let ev1 =
+        seal_room_event(&epoch0, [1; 16], &[], b"ev1", &[0x13; 32], [1; 12], [2; 12]).unwrap();
+    let h1 = compute_dag_event_hash(0, 1, &[], &ev1.payload_cid);
+    let mut c0 = BlindRoomCompactor::new(epoch0.clone(), [0; 32]);
+    c0.admit_and_open_event(h1, 1, &ev1, h1, true).unwrap();
+    let snap0 = c0
+        .prepare_snapshot(
+            [20; 16],
+            b"{\"snap\":0}",
+            &[("alice-e0", &alice_e0.ml_dsa_seed)],
+            &[0x53; 32],
+            [3; 12],
+            [4; 12],
+        )
+        .unwrap();
+    let unsigned_proof = SnapshotConsistencyProof {
+        envelope: None,
+        ..snap0.proof.clone()
+    };
+    let mut unsigned_val = serde_json::to_value(&unsigned_proof).unwrap();
+    unsigned_val["compactedParentHashes"] = serde_json::json!([encode_hex(&h1)]);
+    let unsigned_json = serde_json::to_vec(&unsigned_val).unwrap();
+    let resolver_e0 = |kid: &str| {
+        if kid == "alice-e0" {
+            Some(alice_e0.key.ml_dsa_87_public.clone())
+        } else {
+            None
+        }
+    };
+    assert!(
+        verify_snapshot_compacted_anchors(
+            &unsigned_json,
+            &unsigned_proof,
+            &[],
+            Some(&resolver_e0),
+            0
+        )
+        .is_err(),
+        "min_signers = 0 with missing envelope must NOT accept unsigned compactedParentHashes"
+    );
+    assert!(
+        verify_snapshot_compacted_anchors(&unsigned_json, &unsigned_proof, &[], None, 0).is_err(),
+        "absent resolver with unsigned compactedParentHashes must fail closed"
+    );
+
+    // 2. Historical epoch-0 header signed by alice-e0 + epoch-1 snapshot signed by carol-e1
+    //    MUST verify cleanly via per-epoch policy resolver.
+    let e0_env = sign_envelope(
+        ENVELOPE_DOMAIN_SNAPSHOT,
+        serde_json::json!({
+            "prevStateRoot": encode_hex(&snap0.snapshot.prev_state_root),
+            "deltaMerkleRoot": encode_hex(&snap0.snapshot.delta_merkle_root),
+            "nextStateRoot": encode_hex(&snap0.snapshot.next_state_root),
+            "snapshotCid": encode_hex(&snap0.snapshot.snapshot_cid),
+            "compactedParentHashes": [encode_hex(&h1)],
+        }),
+        &[("alice-e0", &alice_e0.ml_dsa_seed)],
+    )
+    .unwrap();
+    let header_e0 = SnapshotTransitionHeader {
+        epoch: 0,
+        prev_state_root: snap0.snapshot.prev_state_root,
+        delta_merkle_root: snap0.snapshot.delta_merkle_root,
+        next_state_root: snap0.snapshot.next_state_root,
+        snapshot_cid: snap0.snapshot.snapshot_cid,
+        delta_cids: vec![],
+        compacted_parent_hashes: vec![h1],
+        envelope: Some(e0_env),
+    };
+
+    let mut c1 = BlindRoomCompactor::new(epoch1_at_1.clone(), snap0.snapshot.next_state_root);
+    c1.anchor_external_checkpoint(
+        snap0.snapshot.snapshot_cid,
+        snap0.snapshot.next_state_root,
+        0,
+        0,
+    );
+    let ev2 = seal_room_event(
+        &epoch1_at_1,
+        [2; 16],
+        &[snap0.snapshot.snapshot_cid],
+        b"ev2",
+        &[0x14; 32],
+        [5; 12],
+        [6; 12],
+    )
+    .unwrap();
+    let h2 = compute_dag_event_hash(1, 2, &[snap0.snapshot.snapshot_cid], &ev2.payload_cid);
+    c1.admit_and_open_event(h2, 2, &ev2, snap0.snapshot.next_state_root, true)
+        .unwrap();
+    let snap1 = c1
+        .prepare_snapshot(
+            [21; 16],
+            b"{\"snap\":1}",
+            &[("carol-e1", &carol_e1.ml_dsa_seed)],
+            &[0x54; 32],
+            [7; 12],
+            [8; 12],
+        )
+        .unwrap();
+    let e1_env = sign_envelope(
+        ENVELOPE_DOMAIN_SNAPSHOT,
+        serde_json::json!({
+            "prevStateRoot": encode_hex(&snap1.snapshot.prev_state_root),
+            "deltaMerkleRoot": encode_hex(&snap1.snapshot.delta_merkle_root),
+            "nextStateRoot": encode_hex(&snap1.snapshot.next_state_root),
+            "snapshotCid": encode_hex(&snap1.snapshot.snapshot_cid),
+            "compactedParentHashes": [encode_hex(&h2)],
+        }),
+        &[("carol-e1", &carol_e1.ml_dsa_seed)],
+    )
+    .unwrap();
+    let proof_e1 = SnapshotConsistencyProof {
+        prev_state_root: snap1.snapshot.prev_state_root,
+        delta_merkle_root: compute_merkle_root(&snap1.covered_delta_cids),
+        next_state_root: snap1.snapshot.next_state_root,
+        snapshot_cid: snap1.snapshot.snapshot_cid,
+        delta_cids: snap1.covered_delta_cids.clone(),
+        envelope: Some(e1_env),
+    };
+    let mut val_e1 = serde_json::to_value(&proof_e1).unwrap();
+    val_e1["headerChain"] = serde_json::to_value(&[header_e0]).unwrap();
+    val_e1["compactedParentHashes"] = serde_json::json!([encode_hex(&h1), encode_hex(&h2)]);
+    let inbound_e1 = RoomInboundSnapshot {
+        epoch: 1,
+        prev_state_root: snap1.snapshot.prev_state_root,
+        delta_merkle_root: snap1.snapshot.delta_merkle_root,
+        next_state_root: snap1.snapshot.next_state_root,
+        snapshot_cid: snap1.snapshot.snapshot_cid,
+        encrypted_snapshot: snap1.snapshot.encode().unwrap(),
+        pactium_proof_json: serde_json::to_vec(&val_e1).unwrap(),
+    };
+
+    let mut e0_signers = BTreeMap::new();
+    e0_signers.insert(
+        "alice-e0".to_string(),
+        alice_e0.key.ml_dsa_87_public.clone(),
+    );
+    let mut e1_signers = BTreeMap::new();
+    e1_signers.insert(
+        "carol-e1".to_string(),
+        carol_e1.key.ml_dsa_87_public.clone(),
+    );
+    let policy_by_epoch = |epoch: u64| match epoch {
+        0 => Some(SnapshotEpochPolicy::new(e0_signers.clone(), 1)),
+        1 => Some(SnapshotEpochPolicy::new(e1_signers.clone(), 1)),
+        _ => None,
+    };
+
+    let mut bob = BlindRoomCompactor::new(epoch1_at_1.clone(), [0; 32]);
+    let (plain, status) = bob
+        .verify_and_apply_inbound_snapshot_with_epoch_policy(&inbound_e1, &policy_by_epoch)
+        .expect("historical epoch-0 header + epoch-1 snapshot must verify with per-epoch policy");
+    assert_eq!(plain, b"{\"snap\":1}");
+    assert_eq!(status, SnapshotApplyStatus::Advance { steps_verified: 2 });
+
+    // Missing epoch-0 policy MUST fail closed.
+    let only_e1 = |epoch: u64| match epoch {
+        1 => Some(SnapshotEpochPolicy::new(e1_signers.clone(), 1)),
+        _ => None,
+    };
+    let mut bob_missing = BlindRoomCompactor::new(epoch1_at_1, [0; 32]);
+    assert!(
+        bob_missing
+            .verify_and_apply_inbound_snapshot_with_epoch_policy(&inbound_e1, &only_e1)
+            .is_err(),
+        "missing historical epoch policy must fail closed"
+    );
+}

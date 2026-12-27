@@ -23,9 +23,11 @@ use cordinary::blind_room::{
 };
 use cordinary::pactium::{
     DagNode, DagVerdict, ENVELOPE_DOMAIN_SNAPSHOT, ForkReason, HashDagVerifier, KeyResolver,
-    SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotTransitionHeader, compute_merkle_root,
-    encode_hex, parse_snapshot_proof_with_chain, sign_envelope, verify_snapshot_compacted_anchors,
+    SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotEpochPolicy, SnapshotTransitionHeader,
+    compute_merkle_root, encode_hex, parse_snapshot_proof_with_chain, sign_envelope,
+    verify_snapshot_compacted_anchors, verify_snapshot_compacted_anchors_with_epoch_policy,
     verify_snapshot_consistency, verify_snapshot_header_chain,
+    verify_snapshot_header_chain_with_epoch_policy,
 };
 
 const DEFAULT_MAX_INFLIGHT: usize = 16;
@@ -1333,6 +1335,60 @@ impl BlindRoomCompactor {
             self.dag.add_compacted_anchors(&compacted_anchors);
         }
         Ok(result)
+    }
+
+    /// Decodes a wire [`RoomInboundSnapshot`] and verifies the proof,
+    /// `headerChain`, and `compactedParentHashes` using per-epoch
+    /// authoritative quorum policies (`R4-P0-03`).
+    pub fn verify_and_apply_inbound_snapshot_with_epoch_policy(
+        &mut self,
+        inbound: &RoomInboundSnapshot,
+        resolve_epoch_policy: &dyn Fn(u64) -> Option<SnapshotEpochPolicy>,
+    ) -> Result<(Vec<u8>, SnapshotApplyStatus), RoomError> {
+        let snapshot =
+            SealedRoomSnapshot::decode(&inbound.encrypted_snapshot).map_err(RoomError::Crypto)?;
+        if snapshot.epoch != inbound.epoch
+            || snapshot.prev_state_root != inbound.prev_state_root
+            || snapshot.delta_merkle_root != inbound.delta_merkle_root
+            || snapshot.next_state_root != inbound.next_state_root
+            || snapshot.snapshot_cid != inbound.snapshot_cid
+        {
+            return Err(RoomError::InvalidCommitment);
+        }
+        let (proof, chain) = parse_snapshot_proof_with_chain(&inbound.pactium_proof_json)
+            .map_err(RoomError::InvalidSnapshotProof)?;
+        let compacted_anchors = verify_snapshot_compacted_anchors_with_epoch_policy(
+            &inbound.pactium_proof_json,
+            &proof,
+            &chain,
+            inbound.epoch,
+            resolve_epoch_policy,
+        )
+        .map_err(RoomError::InvalidSnapshotProof)?;
+        let status = verify_snapshot_header_chain_with_epoch_policy(
+            &chain,
+            &proof,
+            inbound.epoch,
+            &self.current_state_root,
+            resolve_epoch_policy,
+        )
+        .map_err(RoomError::InvalidSnapshotProof)?;
+        let plaintext =
+            open_room_snapshot(&self.epoch_state, &snapshot).map_err(RoomError::Crypto)?;
+        if matches!(status, SnapshotApplyStatus::Advance { .. }) {
+            self.current_state_root = snapshot.next_state_root;
+            prune_covered_deltas(&mut self.pending_delta_cids, &proof.delta_cids);
+            self.dag.anchor_checkpoint(
+                snapshot.snapshot_cid,
+                snapshot.next_state_root,
+                snapshot.epoch,
+                0,
+            );
+        }
+        if !compacted_anchors.is_empty() {
+            self.dag.add_compacted_anchors(&compacted_anchors);
+        }
+        Ok((plaintext, status))
     }
 }
 

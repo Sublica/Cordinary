@@ -2587,6 +2587,40 @@ fn verify_snapshot_envelope_binding(
     Ok(())
 }
 
+/// Authoritative per-epoch quorum verification policy for snapshots and
+/// historical [`SnapshotTransitionHeader`]s across epoch rotations (`R4-P0-03`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotEpochPolicy {
+    pub eligible_signers: BTreeMap<String, Vec<u8>>,
+    pub min_signers: usize,
+}
+
+impl SnapshotEpochPolicy {
+    /// Creates an authoritative epoch policy. `min_signers` is clamped to at
+    /// least `1` so snapshot verification can never degrade to unsigned acceptance.
+    #[must_use]
+    pub fn new(eligible_signers: BTreeMap<String, Vec<u8>>, min_signers: usize) -> Self {
+        Self {
+            eligible_signers,
+            min_signers: min_signers.max(1),
+        }
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.eligible_signers.is_empty() || self.min_signers == 0 {
+            return Err(Error::terminal(
+                ErrorCode::AuthorizationFailed,
+                Stage::Validation,
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, key_id: &str) -> Option<Vec<u8>> {
+        self.eligible_signers.get(key_id).cloned()
+    }
+}
+
 fn verify_snapshot_proof_integrity(
     proof: &SnapshotConsistencyProof,
     key_resolver: Option<&KeyResolver<'_>>,
@@ -2605,23 +2639,21 @@ fn verify_snapshot_proof_integrity(
         return Err(validation(ErrorCode::DigestMismatch));
     }
     if let Some(resolver) = key_resolver {
-        if min_signers > 0 || proof.envelope.is_some() {
-            let Some(envelope) = &proof.envelope else {
-                return Err(Error::terminal(
-                    ErrorCode::AuthorizationFailed,
-                    Stage::Validation,
-                ));
-            };
-            verify_snapshot_envelope_binding(
-                envelope,
-                &proof.prev_state_root,
-                &proof.delta_merkle_root,
-                &proof.next_state_root,
-                &proof.snapshot_cid,
-                resolver,
-                min_signers.max(1),
-            )?;
-        }
+        let Some(envelope) = &proof.envelope else {
+            return Err(Error::terminal(
+                ErrorCode::AuthorizationFailed,
+                Stage::Validation,
+            ));
+        };
+        verify_snapshot_envelope_binding(
+            envelope,
+            &proof.prev_state_root,
+            &proof.delta_merkle_root,
+            &proof.next_state_root,
+            &proof.snapshot_cid,
+            resolver,
+            min_signers.max(1),
+        )?;
     } else if min_signers > 0 {
         return Err(Error::terminal(
             ErrorCode::AuthorizationFailed,
@@ -2725,12 +2757,12 @@ fn collect_signed_anchors_from_envelope(
 /// Parses and validates `"compactedParentHashes"` against the signed snapshot
 /// commitment(s) on `proof` and any `header_chain` entries (`R4-P0-03`).
 ///
-/// When `key_resolver` is `Some` and `min_signers > 0`, every envelope
-/// contributing anchors (both `proof.envelope` and any header envelope in
-/// `header_chain`) is cryptographically verified against `(key_resolver,
-/// min_signers)` so an attacker cannot inject anchors via an unverified
-/// header before `start_idx`. Forged or unsigned anchors fail closed with
-/// `ContentIdentityMismatch`.
+/// Whenever `key_resolver` is `Some` or `min_signers > 0`, `min_signers` is
+/// clamped to at least `1` (never defaulting to unsigned acceptance). Every
+/// envelope contributing anchors (both `proof.envelope` and any header
+/// envelope in `header_chain`) is cryptographically verified against
+/// `(key_resolver, min_signers.max(1))`, and any non-empty
+/// `compactedParentHashes` without a verified signed commitment fails closed.
 pub fn verify_snapshot_compacted_anchors(
     proof_json: &[u8],
     proof: &SnapshotConsistencyProof,
@@ -2742,7 +2774,13 @@ pub fn verify_snapshot_compacted_anchors(
     if anchors.contains(&[0_u8; 32]) {
         return Err(validation(ErrorCode::InvalidRepresentation));
     }
-    let require_signed_binding = key_resolver.is_some() && min_signers > 0;
+    if key_resolver.is_none() && min_signers > 0 {
+        return Err(Error::terminal(
+            ErrorCode::AuthorizationFailed,
+            Stage::Validation,
+        ));
+    }
+    let effective_min_signers = min_signers.max(1);
     let mut signed_anchors = BTreeSet::new();
     let mut saw_commitment_field = false;
     if let Some(env) = proof.envelope.as_ref() {
@@ -2754,17 +2792,18 @@ pub fn verify_snapshot_compacted_anchors(
             &mut proof_has_anchors,
         )?;
         if proof_has_anchors {
-            if let Some(resolver) = key_resolver {
-                verify_snapshot_envelope_binding(
-                    env,
-                    &proof.prev_state_root,
-                    &proof.delta_merkle_root,
-                    &proof.next_state_root,
-                    &proof.snapshot_cid,
-                    resolver,
-                    min_signers.max(1),
-                )?;
-            }
+            let resolver = key_resolver.ok_or_else(|| {
+                Error::terminal(ErrorCode::AuthorizationFailed, Stage::Validation)
+            })?;
+            verify_snapshot_envelope_binding(
+                env,
+                &proof.prev_state_root,
+                &proof.delta_merkle_root,
+                &proof.next_state_root,
+                &proof.snapshot_cid,
+                resolver,
+                effective_min_signers,
+            )?;
             saw_commitment_field = true;
             signed_anchors.extend(proof_anchors);
         }
@@ -2779,17 +2818,18 @@ pub fn verify_snapshot_compacted_anchors(
                 &mut hdr_has_anchors,
             )?;
             if hdr_has_anchors {
-                if let Some(resolver) = key_resolver {
-                    verify_snapshot_envelope_binding(
-                        env,
-                        &header.prev_state_root,
-                        &header.delta_merkle_root,
-                        &header.next_state_root,
-                        &header.snapshot_cid,
-                        resolver,
-                        min_signers.max(1),
-                    )?;
-                }
+                let resolver = key_resolver.ok_or_else(|| {
+                    Error::terminal(ErrorCode::AuthorizationFailed, Stage::Validation)
+                })?;
+                verify_snapshot_envelope_binding(
+                    env,
+                    &header.prev_state_root,
+                    &header.delta_merkle_root,
+                    &header.next_state_root,
+                    &header.snapshot_cid,
+                    resolver,
+                    effective_min_signers,
+                )?;
                 saw_commitment_field = true;
                 signed_anchors.extend(hdr_anchors);
             }
@@ -2798,11 +2838,100 @@ pub fn verify_snapshot_compacted_anchors(
     if anchors.is_empty() {
         return Ok(Vec::new());
     }
-    if require_signed_binding || saw_commitment_field {
-        for anchor in &anchors {
-            if !signed_anchors.contains(anchor) {
-                return Err(validation(ErrorCode::ContentIdentityMismatch));
+    if !saw_commitment_field {
+        return Err(validation(ErrorCode::ContentIdentityMismatch));
+    }
+    for anchor in &anchors {
+        if !signed_anchors.contains(anchor) {
+            return Err(validation(ErrorCode::ContentIdentityMismatch));
+        }
+    }
+    let dedup: BTreeSet<[u8; 32]> = anchors.into_iter().collect();
+    Ok(dedup.into_iter().collect())
+}
+
+/// Parses and validates `"compactedParentHashes"` against signed snapshot
+/// commitments using each snapshot/header's own authoritative epoch policy
+/// (`R4-P0-03`). Fails closed if any contributing epoch lacks a valid policy
+/// (`min_signers >= 1`, non-empty `eligible_signers`) or if any anchor lacks a
+/// verified signed commitment.
+pub fn verify_snapshot_compacted_anchors_with_epoch_policy(
+    proof_json: &[u8],
+    proof: &SnapshotConsistencyProof,
+    header_chain: &[SnapshotTransitionHeader],
+    target_epoch: u64,
+    resolve_epoch_policy: &dyn Fn(u64) -> Option<SnapshotEpochPolicy>,
+) -> Result<Vec<[u8; 32]>, Error> {
+    let anchors = parse_snapshot_compacted_anchors(proof_json)?;
+    if anchors.contains(&[0_u8; 32]) {
+        return Err(validation(ErrorCode::InvalidRepresentation));
+    }
+    let target_policy = resolve_epoch_policy(target_epoch)
+        .ok_or_else(|| Error::terminal(ErrorCode::AuthorizationFailed, Stage::Validation))?;
+    target_policy.validate()?;
+    let mut signed_anchors = BTreeSet::new();
+    let mut saw_commitment_field = false;
+    if let Some(env) = proof.envelope.as_ref() {
+        let mut proof_has_anchors = false;
+        let mut proof_anchors = BTreeSet::new();
+        collect_signed_anchors_from_envelope(
+            Some(env),
+            &mut proof_anchors,
+            &mut proof_has_anchors,
+        )?;
+        if proof_has_anchors {
+            let resolver = |key_id: &str| target_policy.resolve(key_id);
+            verify_snapshot_envelope_binding(
+                env,
+                &proof.prev_state_root,
+                &proof.delta_merkle_root,
+                &proof.next_state_root,
+                &proof.snapshot_cid,
+                &resolver,
+                target_policy.min_signers,
+            )?;
+            saw_commitment_field = true;
+            signed_anchors.extend(proof_anchors);
+        }
+    }
+    for header in header_chain {
+        if let Some(env) = header.envelope.as_ref() {
+            let mut hdr_has_anchors = false;
+            let mut hdr_anchors = BTreeSet::new();
+            collect_signed_anchors_from_envelope(
+                Some(env),
+                &mut hdr_anchors,
+                &mut hdr_has_anchors,
+            )?;
+            if hdr_has_anchors {
+                let hdr_policy = resolve_epoch_policy(header.epoch).ok_or_else(|| {
+                    Error::terminal(ErrorCode::AuthorizationFailed, Stage::Validation)
+                })?;
+                hdr_policy.validate()?;
+                let resolver = |key_id: &str| hdr_policy.resolve(key_id);
+                verify_snapshot_envelope_binding(
+                    env,
+                    &header.prev_state_root,
+                    &header.delta_merkle_root,
+                    &header.next_state_root,
+                    &header.snapshot_cid,
+                    &resolver,
+                    hdr_policy.min_signers,
+                )?;
+                saw_commitment_field = true;
+                signed_anchors.extend(hdr_anchors);
             }
+        }
+    }
+    if anchors.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !saw_commitment_field {
+        return Err(validation(ErrorCode::ContentIdentityMismatch));
+    }
+    for anchor in &anchors {
+        if !signed_anchors.contains(anchor) {
+            return Err(validation(ErrorCode::ContentIdentityMismatch));
         }
     }
     let dedup: BTreeSet<[u8; 32]> = anchors.into_iter().collect();
@@ -2886,29 +3015,135 @@ pub fn verify_snapshot_header_chain(
             return Err(validation(ErrorCode::DigestMismatch));
         }
         if let Some(resolver) = key_resolver {
-            if min_signers > 0 || header.envelope.is_some() {
-                let Some(envelope) = &header.envelope else {
-                    return Err(Error::terminal(
-                        ErrorCode::AuthorizationFailed,
-                        Stage::Validation,
-                    ));
-                };
-                verify_snapshot_envelope_binding(
-                    envelope,
-                    &header.prev_state_root,
-                    &header.delta_merkle_root,
-                    &header.next_state_root,
-                    &header.snapshot_cid,
-                    resolver,
-                    min_signers.max(1),
-                )?;
-            }
+            let Some(envelope) = &header.envelope else {
+                return Err(Error::terminal(
+                    ErrorCode::AuthorizationFailed,
+                    Stage::Validation,
+                ));
+            };
+            verify_snapshot_envelope_binding(
+                envelope,
+                &header.prev_state_root,
+                &header.delta_merkle_root,
+                &header.next_state_root,
+                &header.snapshot_cid,
+                resolver,
+                min_signers.max(1),
+            )?;
         } else if min_signers > 0 {
             return Err(Error::terminal(
                 ErrorCode::AuthorizationFailed,
                 Stage::Validation,
             ));
         }
+        cursor = header.next_state_root;
+        steps += 1;
+        if cursor == target_proof.prev_state_root {
+            return Ok(SnapshotApplyStatus::Advance {
+                steps_verified: steps + 1,
+            });
+        }
+        if cursor == target_proof.next_state_root
+            && header.prev_state_root == target_proof.prev_state_root
+            && header.snapshot_cid == target_proof.snapshot_cid
+        {
+            return Ok(SnapshotApplyStatus::Advance {
+                steps_verified: steps,
+            });
+        }
+    }
+
+    if cursor == target_proof.prev_state_root {
+        return Ok(SnapshotApplyStatus::Advance {
+            steps_verified: steps + 1,
+        });
+    }
+    Err(validation(ErrorCode::StateRollback))
+}
+
+/// Verifies either a direct snapshot transition, an idempotent replay, or a
+/// continuous signed [`SnapshotTransitionHeader`] chain (`R_0 -> R_1 -> ... -> R_k`)
+/// where each header and the target proof are verified against their own
+/// authoritative epoch policy (`R4-P0-03`).
+pub fn verify_snapshot_header_chain_with_epoch_policy(
+    headers: &[SnapshotTransitionHeader],
+    target_proof: &SnapshotConsistencyProof,
+    target_epoch: u64,
+    local_state_root: &[u8; 32],
+    resolve_epoch_policy: &dyn Fn(u64) -> Option<SnapshotEpochPolicy>,
+) -> Result<SnapshotApplyStatus, Error> {
+    let target_policy = resolve_epoch_policy(target_epoch)
+        .ok_or_else(|| Error::terminal(ErrorCode::AuthorizationFailed, Stage::Validation))?;
+    target_policy.validate()?;
+    let target_resolver = |key_id: &str| target_policy.resolve(key_id);
+    verify_snapshot_proof_integrity(
+        target_proof,
+        Some(&target_resolver),
+        target_policy.min_signers,
+    )?;
+
+    if target_proof.next_state_root == *local_state_root {
+        return Ok(SnapshotApplyStatus::AlreadyApplied);
+    }
+    if target_proof.prev_state_root == *local_state_root {
+        return Ok(SnapshotApplyStatus::Advance { steps_verified: 1 });
+    }
+    if headers.is_empty() {
+        return Err(validation(ErrorCode::StateRollback));
+    }
+
+    let start_idx = if let Some(idx) = headers
+        .iter()
+        .position(|h| h.prev_state_root == *local_state_root)
+    {
+        idx
+    } else if let Some(idx) = headers
+        .iter()
+        .position(|h| h.next_state_root == *local_state_root)
+    {
+        idx + 1
+    } else {
+        return Err(validation(ErrorCode::StateRollback));
+    };
+
+    let mut cursor = *local_state_root;
+    let mut steps = 0_usize;
+    for header in &headers[start_idx..] {
+        if header.prev_state_root != cursor {
+            return Err(validation(ErrorCode::StateRollback));
+        }
+        if !header.delta_cids.is_empty()
+            && compute_merkle_root(&header.delta_cids) != header.delta_merkle_root
+        {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+        let expected_next = compute_next_state_root(
+            &header.prev_state_root,
+            &header.delta_merkle_root,
+            &header.snapshot_cid,
+        );
+        if expected_next != header.next_state_root {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+        let hdr_policy = resolve_epoch_policy(header.epoch)
+            .ok_or_else(|| Error::terminal(ErrorCode::AuthorizationFailed, Stage::Validation))?;
+        hdr_policy.validate()?;
+        let Some(envelope) = &header.envelope else {
+            return Err(Error::terminal(
+                ErrorCode::AuthorizationFailed,
+                Stage::Validation,
+            ));
+        };
+        let hdr_resolver = |key_id: &str| hdr_policy.resolve(key_id);
+        verify_snapshot_envelope_binding(
+            envelope,
+            &header.prev_state_root,
+            &header.delta_merkle_root,
+            &header.next_state_root,
+            &header.snapshot_cid,
+            &hdr_resolver,
+            hdr_policy.min_signers,
+        )?;
         cursor = header.next_state_root;
         steps += 1;
         if cursor == target_proof.prev_state_root {

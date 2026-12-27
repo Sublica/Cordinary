@@ -865,6 +865,7 @@ fn report(out: &mut impl Write, received: usize, refused: usize) -> Result<(), S
 /// preventing deterministic refusal of multi-packet spool batches.
 trait DriveOps {
     fn persist_checkpoint(&self) -> Result<(), String>;
+    fn pending_plaintext_ids(&mut self) -> Result<Vec<cordinary::state::PendingId>, String>;
     fn receive_one(
         &mut self,
         packet: &[u8],
@@ -882,6 +883,17 @@ impl DriveOps for crate::session::ResponderDrive<RustCryptoProvider> {
     fn persist_checkpoint(&self) -> Result<(), String> {
         self.persist()
             .map_err(|refusal| format!("persist: {refusal}"))
+    }
+    fn pending_plaintext_ids(&mut self) -> Result<Vec<cordinary::state::PendingId>, String> {
+        Ok(self
+            .endpoint()
+            .map_err(|refusal| format!("endpoint: {refusal}"))?
+            .pending_items()
+            .map_err(|error| format!("pending_items: {error:?}"))?
+            .into_iter()
+            .filter(|item| matches!(item.kind(), cordinary::state::PendingKind::Plaintext(_)))
+            .map(|item| item.id())
+            .collect())
     }
     fn receive_one(
         &mut self,
@@ -917,6 +929,17 @@ impl DriveOps for crate::session::InitiatorDrive<RustCryptoProvider> {
         self.persist()
             .map_err(|refusal| format!("persist: {refusal}"))
     }
+    fn pending_plaintext_ids(&mut self) -> Result<Vec<cordinary::state::PendingId>, String> {
+        Ok(self
+            .endpoint()
+            .map_err(|refusal| format!("endpoint: {refusal}"))?
+            .pending_items()
+            .map_err(|error| format!("pending_items: {error:?}"))?
+            .into_iter()
+            .filter(|item| matches!(item.kind(), cordinary::state::PendingKind::Plaintext(_)))
+            .map(|item| item.id())
+            .collect())
+    }
     fn receive_one(
         &mut self,
         packet: &[u8],
@@ -946,6 +969,17 @@ impl DriveOps for crate::session::InitiatorDrive<RustCryptoProvider> {
     }
 }
 
+fn is_transient_or_pending_error(error: &cordinary::error::Error) -> bool {
+    error.retryable
+        || matches!(
+            error.code,
+            crate::ErrorCode::ProviderFailure
+                | crate::ErrorCode::InvalidTransition
+                | crate::ErrorCode::Conflict
+        )
+        || matches!(error.stage, crate::Stage::Provider | crate::Stage::Commit)
+}
+
 fn process_spool_batch<D: DriveOps>(
     drive: &mut D,
     spool: &Spool,
@@ -955,6 +989,18 @@ fn process_spool_batch<D: DriveOps>(
 ) -> Result<(usize, usize), String> {
     let mut received = 0_usize;
     let mut refused = 0_usize;
+    // R4-P1-07: Before reading any new spool packets, drain, write/flush,
+    // settle, and persist any restored `PendingKind::Plaintext(_)` left over
+    // from a prior mid-delivery crash.
+    for pending in drive.pending_plaintext_ids()? {
+        let mut sink = PlaintextSink {
+            dir: sink_dir.clone(),
+            out,
+        };
+        drive.release_one(pending, &mut sink)?;
+        drive.persist_checkpoint()?;
+        received += 1;
+    }
     for (_seq, path) in stored {
         let packet = spool
             .peek(path)
@@ -986,6 +1032,11 @@ fn process_spool_batch<D: DriveOps>(
                     .ack(path, false)
                     .map_err(|error| format!("spool: {error}"))?;
                 received += 1;
+            }
+            Err(error) if is_transient_or_pending_error(&error) => {
+                // R4-P1-07: Keep spool entry in place on transient I/O,
+                // provider, or pending-state errors so a retry preserves order.
+                return Err(format!("deferred: {error}"));
             }
             Err(_) => {
                 spool
@@ -1156,6 +1207,212 @@ mod tests {
             0
         };
         assert_eq!(refused_count, 0, "refused/ must contain 0 files");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r4_p1_07_drains_restored_pending_plaintext_before_new_spool_packet_and_preserves_transient_errors()
+     {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100);
+        let root = std::env::temp_dir().join(format!(
+            "cordinary-cli-spool-r4-p1-07-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let responder_dir = root.join("responder");
+        let initiator_dir = root.join("initiator");
+        let spool_dir = root.join("spool");
+        let out_dir = root.join("out");
+        for d in [&responder_dir, &initiator_dir, &spool_dir, &out_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let bundle_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/v1/cordinary.bundle.json");
+        let bundle_bytes = std::fs::read(&bundle_path).expect("cordinary.bundle.json exists");
+        let line = AuthorityBundle::new(&bundle_bytes)
+            .admit()
+            .expect("bundle verifies");
+
+        let consumer = EndpointConsumer::new();
+        let clock = SystemClock;
+        let r_custody = FileCustody::open(&responder_dir, RustCryptoProvider).unwrap();
+        let mut i_custody = FileCustody::open(&initiator_dir, RustCryptoProvider).unwrap();
+        let mut r_custody_mut = r_custody.clone();
+        let r_id = LocalIdentity::mint(&mut r_custody_mut).unwrap();
+        let i_id = LocalIdentity::mint(&mut i_custody).unwrap();
+        let mut responder =
+            ResponderDrive::open(&responder_dir, line.clone(), r_custody, RustCryptoProvider)
+                .unwrap();
+        let mut initiator =
+            InitiatorDrive::open(&initiator_dir, line.clone(), i_custody, RustCryptoProvider)
+                .unwrap();
+
+        let now = clock.now_unix_seconds().unwrap();
+        let offer = responder
+            .issue_offer(
+                &r_id,
+                [91; 32],
+                HandleToken::from_bytes([0x41; 32]),
+                1,
+                now - 60,
+                now + 3_600,
+            )
+            .unwrap();
+        let offer = PairingOffer::decode(&offer.encode().unwrap()).unwrap();
+        let submission = initiator
+            .begin(
+                &consumer,
+                &i_id,
+                [92; 32],
+                &offer,
+                HandleToken::from_bytes([0x42; 32]),
+                &StaticTrust::for_identity(&offer.identity),
+                &clock,
+            )
+            .unwrap();
+        let mut r_trust = StaticTrust::new();
+        r_trust.register(i_id.public().clone());
+        let session_handle = HandleToken::from_bytes([0x43; 32]);
+        let (reply, _, _) = responder
+            .accept(
+                &consumer,
+                i_id.public().clone(),
+                &r_id,
+                [91; 32],
+                &r_trust,
+                session_handle,
+                &submission,
+                &clock,
+            )
+            .unwrap();
+        initiator.finish(&reply.encode().unwrap()).unwrap();
+
+        let mut carrier = VecCarrier(Vec::new());
+        for payload in [b"before-crash".as_slice(), b"after-restart".as_slice()] {
+            let pending = initiator
+                .endpoint()
+                .unwrap()
+                .send_record(payload, None)
+                .unwrap();
+            initiator
+                .endpoint()
+                .unwrap()
+                .dispatch_pending(pending, &mut carrier, &mut IgnoreEffects)
+                .unwrap();
+            initiator.persist().unwrap();
+        }
+        assert_eq!(carrier.0.len(), 2);
+
+        // Simulate crash AFTER receive_record + persist_checkpoint, BEFORE release_one:
+        let _pending_id = responder
+            .endpoint()
+            .unwrap()
+            .receive_record(&carrier.0[0], None)
+            .unwrap();
+        responder.persist().unwrap();
+        drop(responder);
+
+        // Reopen responder from disk: restored state carries PendingKind::Plaintext(_).
+        let reopened_custody = FileCustody::open(&responder_dir, RustCryptoProvider).unwrap();
+        let mut reopened =
+            ResponderDrive::open(&responder_dir, line, reopened_custody, RustCryptoProvider)
+                .unwrap();
+
+        let mut spool = Spool::open(&spool_dir).unwrap();
+        assert!(matches!(
+            spool.accept(2, session_handle, &carrier.0[1]),
+            Verdict::Done
+        ));
+        let stored = spool.stored(session_handle).unwrap();
+        assert_eq!(stored.len(), 1);
+
+        let mut stdout = Vec::new();
+        let (received, refused) = process_spool_batch(
+            &mut reopened,
+            &spool,
+            &stored,
+            Some(out_dir.clone()),
+            &mut stdout,
+        )
+        .expect("restart must drain restored pending plaintext before processing packet #2");
+        assert_eq!(received, 2);
+        assert_eq!(refused, 0);
+        assert!(spool.stored(session_handle).unwrap().is_empty());
+
+        let mut got_payloads: Vec<Vec<u8>> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        got_payloads.sort();
+        assert_eq!(
+            got_payloads,
+            vec![b"after-restart".to_vec(), b"before-crash".to_vec()]
+        );
+
+        // Verify transient/provider/pending-state error preserves spool file in place.
+        struct TransientDrive {
+            custody: FileCustody<RustCryptoProvider>,
+        }
+        impl DriveOps for TransientDrive {
+            fn persist_checkpoint(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn pending_plaintext_ids(
+                &mut self,
+            ) -> Result<Vec<cordinary::state::PendingId>, String> {
+                Ok(vec![])
+            }
+            fn receive_one(
+                &mut self,
+                _packet: &[u8],
+                _fresh: Option<
+                    cordinary::state::StagedSecretHandle<cordinary::state::X25519Private>,
+                >,
+            ) -> Result<cordinary::state::PendingId, cordinary::error::Error> {
+                Err(cordinary::error::Error::terminal(
+                    crate::ErrorCode::ProviderFailure,
+                    crate::Stage::Provider,
+                ))
+            }
+            fn release_one(
+                &mut self,
+                _pending: cordinary::state::PendingId,
+                _sink: &mut PlaintextSink<'_>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn custody_clone(&self) -> FileCustody<RustCryptoProvider> {
+                self.custody.clone()
+            }
+        }
+        assert!(matches!(
+            spool.accept(3, session_handle, b"transient-packet"),
+            Verdict::Done
+        ));
+        let stored_transient = spool.stored(session_handle).unwrap();
+        let mut tdrive = TransientDrive {
+            custody: FileCustody::open(&responder_dir, RustCryptoProvider).unwrap(),
+        };
+        assert!(
+            process_spool_batch(&mut tdrive, &spool, &stored_transient, None, &mut stdout).is_err()
+        );
+        assert_eq!(
+            spool.stored(session_handle).unwrap().len(),
+            1,
+            "transient provider error MUST keep spool entry in place"
+        );
+        let refused_dir = spool_dir.join(session_handle.as_text()).join("refused");
+        let refused_count = if refused_dir.is_dir() {
+            std::fs::read_dir(refused_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(
+            refused_count, 0,
+            "transient error must not move packet to refused/"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
