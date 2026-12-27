@@ -7,7 +7,7 @@
   "description": "Initial V1 end-to-end encrypted communication contracts for untrusted stations.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/LicoLand/Cordinary.git"
+    "url": "https://github.com/Sublica/Cordinary.git"
   },
   "scripts": {
     "artifacts:generate": "node tools/generate-artifact.mjs",

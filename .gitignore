@@ -1,6 +1,10 @@
 node_modules/
 build/
 coverage/
+target/
+crates/cordinary/fuzz/corpus/
+crates/cordinary/fuzz/artifacts/
+crates/cordinary/fuzz/target/
 *.log
 .DS_Store
 
@@ -9,4 +13,24 @@ docs/plans/
 docs/reports/
 docs/references/
 docs/field-decisions/industry-facts.md
+crates/*/docs/plans/
+crates/*/docs/reports/
 cache/
+tmp/
+/.audit/local/
+
+# Secrets & local dev artifacts
+.env
+.env.*
+!.env.example
+dev/
+.cargo/
+custody.index
+identity.json
+peer-identity.json
+endpoint.checkpoint
+endpoint.integrity
+endpoint.generation
+endpoint.scope
+credentials.json
+*.invitation

@@ -1,0 +1,9 @@
+[workspace]
+members = [
+    "crates/cordinary",
+    "crates/cordinary-client",
+]
+exclude = [
+    "crates/cordinary/fuzz",
+]
+resolver = "3"

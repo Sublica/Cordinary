@@ -1,0 +1,46 @@
+[package]
+name = "cordinary-client"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Async Cordinary endpoint client: BadTower mailbox & blind-room carrier, snapshot compactor, obligation spool, ports, and CLI."
+repository = "https://github.com/Sublica/Cordinary"
+readme = "docs/README.md"
+keywords = ["cordinary", "protocol", "post-quantum"]
+categories = ["cryptography", "network-programming"]
+
+[lib]
+name = "cordinary_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cordinary-client"
+path = "src/main.rs"
+
+[dependencies]
+cordinary = { path = "../cordinary", version = "=0.3.0" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.143"
+zeroize = { version = "=1.9.0", default-features = false }
+getrandom = "0.4.3"
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "fs"] }
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["handshake"] }
+url = "2.5.8"
+futures-util = "0.3.34"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1.15.1"
+webpki-roots = "1.0.11"
+
+[dev-dependencies]
+tokio = { version = "1.53.3", features = ["test-util", "rt-multi-thread", "macros", "time", "sync", "net", "fs"] }
+rcgen = "0.13"
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+

@@ -86,12 +86,41 @@ layer; the repository sources below remain authoritative.
 - [Domain vocabulary](CONTEXT.md)
 - [Current status](docs/STATUS.md)
 - [Protocol documents](docs/protocols/)
+- [Blind Room Wire & Crypto Contract (`cordinary.room.v1`)](docs/protocols/blind-room-v1.md)
 - [Definition verification](docs/conformance/verification.md)
 - [Canonical Field Registry](spec/FIELD-REGISTRY.md)
 - [Formal documentation index](docs/README.md)
 
-Run `npm run verify` for the repository-owned source-integrity checks. These
-checks validate the definition graph and generated artifact only; they do not
-claim downstream execution or delivery.
+## Rust Two-Layer Workspace
+
+This repository includes a two-crate Rust workspace (`edition = "2024"`,
+`rust-version = "1.95"`, `#![forbid(unsafe_code)]`):
+
+- **`crates/cordinary`** (zero-I/O protocol kernel): implements the
+  `stable-core` hybrid post-quantum AKE (`ML-KEM-768` + `X25519` + `Ed25519` /
+  `ML-DSA-65` / `ML-DSA-87`), classic Double Ratchet, multi-party Group Epoch
+  Key Tree with per-event independent `DEK` and selective single-event
+  disclosure, MPC Shamir GF(256) secret sharing and `t`-of-`n` quorum helpers,
+  epoch blind write-token derivation, `cordinary.mailbox.v1` /
+  `cordinary.room.v1` deterministic-CBOR wire codecs, and the `Pactium` v1
+  light-client proof verifier (`JCS`, deterministic CBOR, RFC 6962 Merkle
+  inclusion/consistency proofs, Hash-DAG split-view fork detection, and
+  `SnapshotProof` verification). It has zero dependency on `cordinary-client`,
+  `tokio`, network sockets, or filesystem crates.
+- **`crates/cordinary-client`** (async endpoint client, one-way dependency on
+  `cordinary`): implements the `tokio` + `rustls` multiplexed TLS 1.3 WebSocket
+  carriers for `cordinary.mailbox.v1` and `cordinary.room.v1`, sliding-window
+  pipelined batching, local blind-room Hash-DAG sync and encrypted snapshot
+  compaction, durable obligation spool, caller-owned custody/storage ports, and
+  the `cordinary-client` CLI binary.
+
+Run both the definition-integrity suite and the Rust workspace verification:
+
+```sh
+npm run verify
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
 
 License: Apache-2.0.
