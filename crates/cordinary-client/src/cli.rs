@@ -610,6 +610,20 @@ fn finish(options: &Options, out: &mut impl Write) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+/// Buffers released plaintexts in memory during spool reading so neither
+/// files nor stdout receive output before `drive.persist()` commits (`R2A-P0-06`).
+#[derive(Default)]
+struct BufferedPlaintextSink {
+    records: Vec<Vec<u8>>,
+}
+
+impl PlaintextReceiver for BufferedPlaintextSink {
+    fn release(&mut self, plaintext: &[u8]) -> Result<(), Error> {
+        self.records.push(plaintext.to_vec());
+        Ok(())
+    }
+}
+
 /// The caller's plaintext receiver: each released record lands in
 /// `dir/<digest>.record`, or raw on the command's writer.
 struct PlaintextSink<'a> {
@@ -834,38 +848,36 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
         "responder" => {
             let mut drive = responder_drive(options)?;
             let custody = drive.custody_mut().clone();
-            let (received, refused, dispositions) = read_spool(
+            let (received, refused, dispositions, buffered) = read_spool(
                 drive
                     .endpoint()
                     .map_err(|refusal| format!("endpoint: {refusal}"))?,
                 custody,
                 &spool,
                 &stored,
-                sink_dir,
-                out,
             )?;
             drive
                 .persist()
                 .map_err(|refusal| format!("persist: {refusal}"))?;
+            flush_buffered_plaintexts(sink_dir, out, &buffered)?;
             ack_spool(&spool, &dispositions)?;
             report(out, received, refused)
         }
         "initiator" => {
             let mut drive = initiator_drive(options)?;
             let custody = drive.custody_mut().clone();
-            let (received, refused, dispositions) = read_spool(
+            let (received, refused, dispositions, buffered) = read_spool(
                 drive
                     .endpoint()
                     .map_err(|refusal| format!("endpoint: {refusal}"))?,
                 custody,
                 &spool,
                 &stored,
-                sink_dir,
-                out,
             )?;
             drive
                 .persist()
                 .map_err(|refusal| format!("persist: {refusal}"))?;
+            flush_buffered_plaintexts(sink_dir, out, &buffered)?;
             ack_spool(&spool, &dispositions)?;
             report(out, received, refused)
         }
@@ -879,15 +891,14 @@ fn report(out: &mut impl Write, received: usize, refused: usize) -> Result<(), S
 }
 
 type SpoolDispositions = Vec<(PathBuf, bool)>;
+type SpoolReadBatch = (usize, usize, SpoolDispositions, Vec<Vec<u8>>);
 
 fn read_spool<R, C, S>(
     endpoint: &mut cordinary::endpoint::Endpoint<R, RustCryptoProvider, C, S>,
     mut custody: FileCustody<RustCryptoProvider>,
     spool: &Spool,
     stored: &[(u64, PathBuf)],
-    sink_dir: Option<PathBuf>,
-    out: &mut dyn Write,
-) -> Result<(usize, usize, SpoolDispositions), String>
+) -> Result<SpoolReadBatch, String>
 where
     R: cordinary::endpoint::Role,
     C: cordinary::state::KeyCustody,
@@ -905,7 +916,7 @@ where
                 )
             })
     };
-    let mut sink = EndpointSink::with_fresh(endpoint, PlaintextSink { dir: sink_dir, out }, fresh);
+    let mut sink = EndpointSink::with_fresh(endpoint, BufferedPlaintextSink::default(), fresh);
     let mut dispositions = Vec::with_capacity(stored.len());
     for (seq, path) in stored {
         let packet = spool
@@ -917,7 +928,23 @@ where
         sink.accept(*seq, HandleToken::from_bytes([0_u8; 32]), &packet);
         dispositions.push((path.clone(), sink.refused().len() > refused_before));
     }
-    Ok((sink.received().len(), sink.refused().len(), dispositions))
+    let received_len = sink.received().len();
+    let refused_len = sink.refused().len();
+    let buffered = sink.into_receiver().records;
+    Ok((received_len, refused_len, dispositions, buffered))
+}
+
+fn flush_buffered_plaintexts(
+    sink_dir: Option<PathBuf>,
+    out: &mut dyn Write,
+    records: &[Vec<u8>],
+) -> Result<(), String> {
+    let mut sink = PlaintextSink { dir: sink_dir, out };
+    for plaintext in records {
+        sink.release(plaintext)
+            .map_err(|error| format!("plaintext output: {error}"))?;
+    }
+    Ok(())
 }
 
 fn ack_spool(spool: &Spool, dispositions: &[(PathBuf, bool)]) -> Result<(), String> {

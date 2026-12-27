@@ -196,6 +196,12 @@ where
     pub fn refused(&self) -> &[Error] {
         &self.refused
     }
+
+    /// Consumes the sink and returns the underlying plaintext receiver.
+    #[must_use]
+    pub fn into_receiver(self) -> T {
+        self.receiver
+    }
 }
 
 impl<R, P, C, S, T, F> PacketSink for EndpointSink<'_, R, P, C, S, T, F>

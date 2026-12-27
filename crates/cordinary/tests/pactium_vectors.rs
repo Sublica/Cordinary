@@ -475,4 +475,92 @@ fn pactium_v1_snapshot_proof_vectors_byte_exact() {
         .is_err(),
         "corrupted ledgerConsistencyProof MUST be rejected"
     );
+
+    // Positive + Negative 4 (R2B-P0-03): 15-field ledger-anchored SnapshotProof
+    // matching Pactium `createSnapshotProof` (including prevLedgerSize/RootHash
+    // and nextLedgerSize/RootHash inside transitionHash and signed checkpoint).
+    let prev_size = proof["prevLedgerHead"]["size"].as_u64().unwrap();
+    let prev_root_hash = proof["prevLedgerHead"]["rootHash"].as_str().unwrap();
+    let next_size = proof["nextLedgerHead"]["size"].as_u64().unwrap();
+    let next_root_hash = proof["nextLedgerHead"]["rootHash"].as_str().unwrap();
+    let mut anchored_proof = proof.clone();
+    let cp_obj = anchored_proof["checkpoint"].as_object_mut().unwrap();
+    cp_obj.insert("prevLedgerSize".to_owned(), Value::Number(prev_size.into()));
+    cp_obj.insert(
+        "prevLedgerRootHash".to_owned(),
+        Value::String(prev_root_hash.to_owned()),
+    );
+    cp_obj.insert("nextLedgerSize".to_owned(), Value::Number(next_size.into()));
+    cp_obj.insert(
+        "nextLedgerRootHash".to_owned(),
+        Value::String(next_root_hash.to_owned()),
+    );
+    let anchored_transition = cordinary::pactium::protocol_hash(
+        "snapshot.transition",
+        &serde_json::json!({
+            "deltaCount": cp_obj["deltaCount"],
+            "deltaMerkleRoot": cp_obj["deltaMerkleRoot"],
+            "epoch": cp_obj["epoch"],
+            "fromSeq": cp_obj["fromSeq"],
+            "ledgerId": cp_obj["ledgerId"],
+            "nextLedgerRootHash": next_root_hash,
+            "nextLedgerSize": next_size,
+            "nextStateRoot": cp_obj["nextStateRoot"],
+            "parentHeadHashes": cp_obj["parentHeadHashes"],
+            "prevLedgerRootHash": prev_root_hash,
+            "prevLedgerSize": prev_size,
+            "prevStateRoot": cp_obj["prevStateRoot"],
+            "snapshotBytes": cp_obj["snapshotBytes"],
+            "snapshotCid": cp_obj["snapshotCid"],
+            "toSeq": cp_obj["toSeq"],
+        }),
+    )
+    .unwrap();
+    cp_obj.insert(
+        "transitionHash".to_owned(),
+        Value::String(anchored_transition),
+    );
+    cp_obj.remove("signatures");
+    let signing_input = envelope_signing_input(
+        cordinary::pactium::ENVELOPE_DOMAIN_SNAPSHOT,
+        &Value::Object(cp_obj.clone()),
+    )
+    .unwrap();
+    let raw_signers = env_doc["signers"].as_array().unwrap();
+    let mut flat_sigs = Vec::new();
+    for s in raw_signers.iter().take(2) {
+        let seed_bytes = decode_hex(s["seedHex"].as_str().unwrap()).unwrap();
+        let seed: [u8; 32] = seed_bytes.try_into().unwrap();
+        let sig = RustCryptoProvider.ml_dsa_87_sign(&seed, &signing_input);
+        flat_sigs.push(serde_json::json!({
+            "alg": "ml-dsa-87",
+            "keyId": s["keyId"].as_str().unwrap(),
+            "pubkey": s["pubkeyBase64"].as_str().unwrap(),
+            "sig": cordinary::pactium::encode_standard_base64(&sig),
+        }));
+    }
+    cp_obj.insert("signatures".to_owned(), Value::Array(flat_sigs));
+
+    verify_pactium_snapshot_proof(
+        &anchored_proof,
+        Some(expected_prev),
+        Some(&deltas),
+        &signers,
+        &mode,
+    )
+    .expect("15-field ledger-anchored SnapshotProof must verify");
+
+    let mut tampered_head = anchored_proof.clone();
+    tampered_head["nextLedgerHead"]["size"] = Value::Number((next_size + 1).into());
+    assert!(
+        verify_pactium_snapshot_proof(
+            &tampered_head,
+            Some(expected_prev),
+            Some(&deltas),
+            &signers,
+            &mode,
+        )
+        .is_err(),
+        "tampered nextLedgerHead disagreeing with signed checkpoint MUST be rejected"
+    );
 }

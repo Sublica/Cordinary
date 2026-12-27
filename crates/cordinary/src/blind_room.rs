@@ -31,8 +31,9 @@ pub const ROOM_SUBPROTOCOL: &str = "cordinary.room.v1";
 pub const MAX_ROOM_MEMBERS: usize = 64;
 pub const MAX_ROOM_PARENTS: usize = 16;
 pub const MAX_ROOM_EVENT_BYTES: usize = 524_288;
+pub const MAX_ROOM_ENVELOPE_BYTES: usize = 1_048_576;
 pub const MAX_ROOM_SNAPSHOT_BYTES: usize = 2_097_152;
-pub const MAX_ROOM_FRAME_BYTES: usize = MAX_ROOM_SNAPSHOT_BYTES + 16_384;
+pub const MAX_ROOM_FRAME_BYTES: usize = MAX_ROOM_SNAPSHOT_BYTES + MAX_ROOM_ENVELOPE_BYTES + 16_384;
 pub const MAX_ROOM_REQUEST_ID: u64 = 4_294_967_295;
 pub const MAX_ROOM_RETRY_AFTER_MS: u64 = 60_000;
 
@@ -1373,6 +1374,9 @@ impl RoomClientFrame {
                 map.insert(5, CborValue::Bytes(payload_cid.to_vec()));
                 map.insert(6, CborValue::Bytes(encrypted_event.clone()));
                 if let Some(env) = pactium_envelope_json {
+                    if env.is_empty() || env.len() > MAX_ROOM_ENVELOPE_BYTES {
+                        return Err(validation(ErrorCode::BoundExceeded));
+                    }
                     map.insert(7, CborValue::Bytes(env.clone()));
                 }
             }
@@ -1413,6 +1417,7 @@ impl RoomClientFrame {
                 if encrypted_snapshot.is_empty()
                     || encrypted_snapshot.len() > MAX_ROOM_SNAPSHOT_BYTES
                     || pactium_proof_json.is_empty()
+                    || pactium_proof_json.len() > MAX_ROOM_ENVELOPE_BYTES
                 {
                     return Err(validation(ErrorCode::BoundExceeded));
                 }
@@ -1455,7 +1460,11 @@ impl RoomClientFrame {
                     return Err(validation(ErrorCode::BoundExceeded));
                 }
                 let pactium_envelope_json = if map.contains_key(&7) {
-                    Some(bytes_value(&map, 7)?)
+                    let env = bytes_value(&map, 7)?;
+                    if env.is_empty() || env.len() > MAX_ROOM_ENVELOPE_BYTES {
+                        return Err(validation(ErrorCode::BoundExceeded));
+                    }
+                    Some(env)
                 } else {
                     None
                 };
@@ -1485,6 +1494,7 @@ impl RoomClientFrame {
                 if encrypted_snapshot.is_empty()
                     || encrypted_snapshot.len() > MAX_ROOM_SNAPSHOT_BYTES
                     || pactium_proof_json.is_empty()
+                    || pactium_proof_json.len() > MAX_ROOM_ENVELOPE_BYTES
                 {
                     return Err(validation(ErrorCode::BoundExceeded));
                 }
@@ -1614,6 +1624,7 @@ impl RoomStationFrame {
                 if encrypted_snapshot.is_empty()
                     || encrypted_snapshot.len() > MAX_ROOM_SNAPSHOT_BYTES
                     || pactium_proof_json.is_empty()
+                    || pactium_proof_json.len() > MAX_ROOM_ENVELOPE_BYTES
                 {
                     return Err(validation(ErrorCode::BoundExceeded));
                 }
@@ -1733,6 +1744,7 @@ impl RoomStationFrame {
                 if encrypted_snapshot.is_empty()
                     || encrypted_snapshot.len() > MAX_ROOM_SNAPSHOT_BYTES
                     || pactium_proof_json.is_empty()
+                    || pactium_proof_json.len() > MAX_ROOM_ENVELOPE_BYTES
                 {
                     return Err(validation(ErrorCode::BoundExceeded));
                 }

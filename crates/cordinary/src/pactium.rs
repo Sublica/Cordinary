@@ -1872,35 +1872,8 @@ pub fn verify_pactium_snapshot_proof(
         return Err(validation(ErrorCode::StateRollback));
     }
 
-    let transition_input = serde_json::json!({
-        "deltaCount": cp.get("deltaCount").cloned().unwrap_or(Value::Null),
-        "deltaMerkleRoot": delta_root,
-        "epoch": cp.get("epoch").cloned().unwrap_or(Value::Null),
-        "fromSeq": cp.get("fromSeq").cloned().unwrap_or(Value::Null),
-        "ledgerId": cp.get("ledgerId").cloned().unwrap_or(Value::Null),
-        "nextStateRoot": next_root,
-        "parentHeadHashes": cp.get("parentHeadHashes").cloned().unwrap_or(Value::Null),
-        "prevStateRoot": prev_root,
-        "snapshotBytes": cp.get("snapshotBytes").cloned().unwrap_or(Value::Null),
-        "snapshotCid": snapshot_cid,
-        "toSeq": cp.get("toSeq").cloned().unwrap_or(Value::Null),
-    });
-    let recomputed_transition = protocol_hash("snapshot.transition", &transition_input)?;
-    if recomputed_transition != claimed_transition {
-        return Err(validation(ErrorCode::DigestMismatch));
-    }
-
-    if let Some(d_list) = deltas {
-        if d_list.len() != delta_count {
-            return Err(validation(ErrorCode::DigestMismatch));
-        }
-        let recomputed_delta_root = compute_pactium_delta_merkle_root(d_list)?;
-        if recomputed_delta_root != delta_root {
-            return Err(validation(ErrorCode::DigestMismatch));
-        }
-    }
-
-    // Verify RFC 6962 ledger consistency proof
+    // Read ledger heads first so we can verify signed ledger-head anchoring
+    // whenever the checkpoint carries the 4 Pactium ledger-head fields (R2B-P0-03).
     let prev_head = obj
         .get("prevLedgerHead")
         .and_then(Value::as_object)
@@ -1926,6 +1899,115 @@ pub fn verify_pactium_snapshot_proof(
         .and_then(Value::as_str)
         .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
 
+    let mut transition_map = Map::new();
+    transition_map.insert(
+        "deltaCount".to_owned(),
+        cp.get("deltaCount").cloned().unwrap_or(Value::Null),
+    );
+    transition_map.insert(
+        "deltaMerkleRoot".to_owned(),
+        Value::String(delta_root.to_owned()),
+    );
+    transition_map.insert(
+        "epoch".to_owned(),
+        cp.get("epoch").cloned().unwrap_or(Value::Null),
+    );
+    transition_map.insert(
+        "fromSeq".to_owned(),
+        cp.get("fromSeq").cloned().unwrap_or(Value::Null),
+    );
+    transition_map.insert(
+        "ledgerId".to_owned(),
+        cp.get("ledgerId").cloned().unwrap_or(Value::Null),
+    );
+    transition_map.insert(
+        "nextStateRoot".to_owned(),
+        Value::String(next_root.to_owned()),
+    );
+    transition_map.insert(
+        "parentHeadHashes".to_owned(),
+        cp.get("parentHeadHashes").cloned().unwrap_or(Value::Null),
+    );
+    transition_map.insert(
+        "prevStateRoot".to_owned(),
+        Value::String(prev_root.to_owned()),
+    );
+    transition_map.insert(
+        "snapshotBytes".to_owned(),
+        cp.get("snapshotBytes").cloned().unwrap_or(Value::Null),
+    );
+    transition_map.insert(
+        "snapshotCid".to_owned(),
+        Value::String(snapshot_cid.to_owned()),
+    );
+    transition_map.insert(
+        "toSeq".to_owned(),
+        cp.get("toSeq").cloned().unwrap_or(Value::Null),
+    );
+
+    let has_any_ledger_anchor = cp.contains_key("prevLedgerSize")
+        || cp.contains_key("prevLedgerRootHash")
+        || cp.contains_key("nextLedgerSize")
+        || cp.contains_key("nextLedgerRootHash");
+    if has_any_ledger_anchor {
+        let cp_prev_size =
+            cp.get("prevLedgerSize")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))? as usize;
+        let cp_prev_root = cp
+            .get("prevLedgerRootHash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+        let cp_next_size =
+            cp.get("nextLedgerSize")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))? as usize;
+        let cp_next_root = cp
+            .get("nextLedgerRootHash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+        if cp_prev_size != prev_size
+            || cp_prev_root != prev_head_root
+            || cp_next_size != next_size
+            || cp_next_root != next_head_root
+        {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+        transition_map.insert(
+            "prevLedgerSize".to_owned(),
+            Value::Number((cp_prev_size as u64).into()),
+        );
+        transition_map.insert(
+            "prevLedgerRootHash".to_owned(),
+            Value::String(cp_prev_root.to_owned()),
+        );
+        transition_map.insert(
+            "nextLedgerSize".to_owned(),
+            Value::Number((cp_next_size as u64).into()),
+        );
+        transition_map.insert(
+            "nextLedgerRootHash".to_owned(),
+            Value::String(cp_next_root.to_owned()),
+        );
+    }
+
+    let recomputed_transition =
+        protocol_hash("snapshot.transition", &Value::Object(transition_map))?;
+    if recomputed_transition != claimed_transition {
+        return Err(validation(ErrorCode::DigestMismatch));
+    }
+
+    if let Some(d_list) = deltas {
+        if d_list.len() != delta_count {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+        let recomputed_delta_root = compute_pactium_delta_merkle_root(d_list)?;
+        if recomputed_delta_root != delta_root {
+            return Err(validation(ErrorCode::DigestMismatch));
+        }
+    }
+
+    // Verify RFC 6962 ledger consistency proof
     let consistency: PactiumConsistencyProof = serde_json::from_value(
         obj.get("ledgerConsistencyProof")
             .cloned()
@@ -2033,6 +2115,7 @@ pub fn compute_dag_event_hash(
 pub struct HashDagVerifier {
     nodes: BTreeMap<[u8; 32], DagNode>,
     heads: BTreeSet<[u8; 32]>,
+    compacted_anchors: BTreeSet<[u8; 32]>,
     seq_index: BTreeMap<(u64, u64), [u8; 32]>,
     causal_state_index: BTreeMap<CausalStateKey, [u8; 32]>,
     latest_state_root: [u8; 32],
@@ -2044,6 +2127,7 @@ impl HashDagVerifier {
         Self {
             nodes: BTreeMap::new(),
             heads: BTreeSet::new(),
+            compacted_anchors: BTreeSet::new(),
             seq_index: BTreeMap::new(),
             causal_state_index: BTreeMap::new(),
             latest_state_root: initial_state_root,
@@ -2057,6 +2141,28 @@ impl HashDagVerifier {
         epoch: u64,
         sequence: u64,
     ) {
+        self.anchor_checkpoint_with_anchors(checkpoint_hash, state_root, epoch, sequence, &[]);
+    }
+
+    /// Installs a verified snapshot checkpoint while retaining both previously
+    /// observed ancestor hashes and explicit `compacted_anchors` (pruned parent
+    /// hashes covered by the snapshot) so concurrent uncompacted events whose
+    /// parent was compacted never fail with `MissingParents` (`R2B-P0-04`).
+    pub fn anchor_checkpoint_with_anchors(
+        &mut self,
+        checkpoint_hash: [u8; 32],
+        state_root: [u8; 32],
+        epoch: u64,
+        sequence: u64,
+        extra_anchors: &[[u8; 32]],
+    ) {
+        for existing_hash in self.nodes.keys() {
+            self.compacted_anchors.insert(*existing_hash);
+        }
+        for anchor_hash in extra_anchors {
+            self.compacted_anchors.insert(*anchor_hash);
+        }
+        self.compacted_anchors.insert(checkpoint_hash);
         let anchor = DagNode {
             event_hash: checkpoint_hash,
             epoch,
@@ -2073,6 +2179,19 @@ impl HashDagVerifier {
         self.heads.insert(checkpoint_hash);
         self.seq_index.insert((epoch, sequence), checkpoint_hash);
         self.latest_state_root = state_root;
+    }
+
+    /// Registers authenticated compacted parent boundary hashes so concurrent
+    /// uncompacted events referencing those pruned ancestors verify cleanly.
+    pub fn add_compacted_anchors(&mut self, anchors: &[[u8; 32]]) {
+        for h in anchors {
+            self.compacted_anchors.insert(*h);
+        }
+    }
+
+    #[must_use]
+    pub fn compacted_anchors(&self) -> Vec<[u8; 32]> {
+        self.compacted_anchors.iter().copied().collect()
     }
 
     pub fn admit(&mut self, node: DagNode, enforce_event_hash: bool) -> DagVerdict {
@@ -2115,7 +2234,7 @@ impl HashDagVerifier {
         }
         let mut missing = Vec::new();
         for parent in &node.parent_hashes {
-            if !self.nodes.contains_key(parent) {
+            if !self.nodes.contains_key(parent) && !self.compacted_anchors.contains(parent) {
                 missing.push(*parent);
             }
         }
@@ -2452,6 +2571,40 @@ pub fn parse_snapshot_proof_with_chain(
         Some(_) => return Err(validation(ErrorCode::InvalidRepresentation)),
     };
     Ok((proof, chain))
+}
+
+/// Parses optional `"compactedParentHashes"` (pruned causal boundary anchors
+/// covered by a snapshot) embedded in a `pactium_proof_json` payload.
+pub fn parse_snapshot_compacted_anchors(proof_json: &[u8]) -> Result<Vec<[u8; 32]>, Error> {
+    let val: Value = serde_json::from_slice(proof_json)
+        .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
+    match val.get("compactedParentHashes") {
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => {
+                        let hex = s.strip_prefix("sha256:").unwrap_or(s);
+                        out.push(decode_hex_32(hex)?);
+                    }
+                    Value::Array(bytes) if bytes.len() == 32 => {
+                        let mut arr = [0_u8; 32];
+                        for (idx, b) in bytes.iter().enumerate() {
+                            arr[idx] = b
+                                .as_u64()
+                                .and_then(|n| u8::try_from(n).ok())
+                                .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+                        }
+                        out.push(arr);
+                    }
+                    _ => return Err(validation(ErrorCode::InvalidRepresentation)),
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::Null) | None => Ok(Vec::new()),
+        Some(_) => Err(validation(ErrorCode::InvalidRepresentation)),
+    }
 }
 
 /// Verifies a [`SnapshotConsistencyProof`] fail-closed before accepting a

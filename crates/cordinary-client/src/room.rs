@@ -24,8 +24,8 @@ use cordinary::blind_room::{
 use cordinary::pactium::{
     DagNode, DagVerdict, ENVELOPE_DOMAIN_SNAPSHOT, ForkReason, HashDagVerifier, KeyResolver,
     SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotTransitionHeader, encode_hex,
-    parse_snapshot_proof_with_chain, sign_envelope, verify_snapshot_consistency,
-    verify_snapshot_header_chain,
+    parse_snapshot_compacted_anchors, parse_snapshot_proof_with_chain, sign_envelope,
+    verify_snapshot_consistency, verify_snapshot_header_chain,
 };
 
 const DEFAULT_MAX_INFLIGHT: usize = 16;
@@ -814,15 +814,18 @@ impl BlindRoomClient {
             let budget_hit =
                 all_events.len() >= MAX_SYNC_ALL_EVENTS || buffered_bytes >= MAX_SYNC_ALL_BYTES;
             let no_progress = new_in_page == 0 && next_heads == current_heads;
-            let done = if page.has_more {
-                no_progress
-            } else {
-                page_event_count < effective_limit as usize
-                    || next_heads.is_empty()
-                    || next_heads == current_heads
-            };
-
             current_heads = next_heads;
+            if page.has_more && no_progress {
+                // Station reported more pages exist but made zero frontier progress:
+                // stop looping while signaling `has_more = true` so callers do not
+                // falsely treat sync as converged (`R2B-P1-08`).
+                remaining_more = true;
+                break;
+            }
+            let done = !page.has_more
+                && (page_event_count < effective_limit as usize
+                    || current_heads.is_empty()
+                    || no_progress);
             if done {
                 remaining_more = false;
                 break;
@@ -955,6 +958,27 @@ impl BlindRoomCompactor {
         self.dag.heads()
     }
 
+    /// Registers authenticated compacted parent boundary hashes so concurrent
+    /// uncompacted events referencing pruned ancestors verify cleanly (`R2B-P0-04`).
+    pub fn add_compacted_anchors(&mut self, anchors: &[[u8; 32]]) {
+        self.dag.add_compacted_anchors(anchors);
+    }
+
+    /// Anchors an externally verified (e.g., prior-epoch undisclosed) snapshot
+    /// checkpoint in the local Hash-DAG without decrypting it, so post-snapshot
+    /// events referencing `snapshot_cid` as parent verify cleanly (`R2-CARBON-P0-3`).
+    pub fn anchor_external_checkpoint(
+        &mut self,
+        snapshot_cid: [u8; 32],
+        state_root: [u8; 32],
+        epoch: u64,
+        sequence: u64,
+    ) {
+        self.current_state_root = state_root;
+        self.dag
+            .anchor_checkpoint(snapshot_cid, state_root, epoch, sequence);
+    }
+
     /// Replaces the active epoch state after an epoch key-tree rotation.
     pub fn advance_epoch(&mut self, next_epoch_state: EpochTreeState) {
         self.epoch_state = next_epoch_state;
@@ -1069,25 +1093,39 @@ impl BlindRoomCompactor {
         })
     }
 
-    /// Phase 2 of two-phase snapshot compaction: advances `current_state_root`,
-    /// prunes only the `covered_delta_cids` folded into `prepared` (preserving
-    /// any concurrent deltas), and anchors the Hash-DAG checkpoint.
+    /// Phase 2 of two-phase snapshot compaction (offline/local commit):
+    /// verifies `prepared.proof` consistency against `prepared.snapshot`,
+    /// advances `current_state_root`, prunes only `covered_delta_cids`, and
+    /// anchors the Hash-DAG checkpoint while retaining compacted parent anchors.
     pub fn commit_prepared_snapshot(
         &mut self,
         prepared: &PreparedRoomSnapshot,
     ) -> Result<(), RoomError> {
-        self.commit_snapshot_internal(&prepared.snapshot, &prepared.covered_delta_cids, 0)
+        if prepared.snapshot.prev_state_root != prepared.proof.prev_state_root
+            || prepared.snapshot.delta_merkle_root != prepared.proof.delta_merkle_root
+            || prepared.snapshot.next_state_root != prepared.proof.next_state_root
+            || prepared.snapshot.snapshot_cid != prepared.proof.snapshot_cid
+        {
+            return Err(RoomError::InvalidCommitment);
+        }
+        verify_snapshot_consistency(&prepared.proof, &self.current_state_root, None, 0)
+            .map_err(RoomError::InvalidSnapshotProof)?;
+        self.commit_snapshot_internal(&prepared.snapshot, &prepared.covered_delta_cids, 0, &[])
     }
 
     /// Phase 2 of two-phase snapshot compaction given a station [`AppendReceipt`].
+    ///
+    /// Fails closed unless the station receipt explicitly echoes BOTH
+    /// `state_root == Some(snapshot.next_state_root)` AND
+    /// `event_hash == Some(snapshot.snapshot_cid)` (`R2A-P0-07`).
     pub fn commit_snapshot_receipt(
         &mut self,
         snapshot: &SealedRoomSnapshot,
         covered_delta_cids: &[[u8; 32]],
         receipt: &AppendReceipt,
     ) -> Result<(), RoomError> {
-        if let Some(root) = receipt.state_root
-            && root != snapshot.next_state_root
+        if receipt.state_root != Some(snapshot.next_state_root)
+            || receipt.event_hash != Some(snapshot.snapshot_cid)
         {
             return Err(RoomError::InvalidCommitment);
         }
@@ -1095,6 +1133,7 @@ impl BlindRoomCompactor {
             snapshot,
             covered_delta_cids,
             receipt.delivery_sequence.unwrap_or(0),
+            &[],
         )
     }
 
@@ -1103,8 +1142,12 @@ impl BlindRoomCompactor {
         snapshot: &SealedRoomSnapshot,
         covered_delta_cids: &[[u8; 32]],
         checkpoint_seq: u64,
+        compacted_anchors: &[[u8; 32]],
     ) -> Result<(), RoomError> {
         if self.current_state_root == snapshot.next_state_root {
+            if !compacted_anchors.is_empty() {
+                self.dag.add_compacted_anchors(compacted_anchors);
+            }
             return Ok(());
         }
         if self.current_state_root != snapshot.prev_state_root {
@@ -1115,11 +1158,12 @@ impl BlindRoomCompactor {
         }
         self.current_state_root = snapshot.next_state_root;
         prune_covered_deltas(&mut self.pending_delta_cids, covered_delta_cids);
-        self.dag.anchor_checkpoint(
+        self.dag.anchor_checkpoint_with_anchors(
             snapshot.snapshot_cid,
             snapshot.next_state_root,
             snapshot.epoch,
             checkpoint_seq,
+            compacted_anchors,
         );
         Ok(())
     }
@@ -1252,13 +1296,19 @@ impl BlindRoomCompactor {
         }
         let (proof, chain) = parse_snapshot_proof_with_chain(&inbound.pactium_proof_json)
             .map_err(RoomError::InvalidSnapshotProof)?;
-        self.verify_and_apply_remote_snapshot_with_chain(
+        let compacted_anchors = parse_snapshot_compacted_anchors(&inbound.pactium_proof_json)
+            .map_err(RoomError::InvalidSnapshotProof)?;
+        let result = self.verify_and_apply_remote_snapshot_with_chain(
             &snapshot,
             &proof,
             &chain,
             key_resolver,
             min_signers,
-        )
+        )?;
+        if !compacted_anchors.is_empty() {
+            self.dag.add_compacted_anchors(&compacted_anchors);
+        }
+        Ok(result)
     }
 }
 

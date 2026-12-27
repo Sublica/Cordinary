@@ -852,3 +852,139 @@ fn spool_two_phase_peek_preserves_packet_until_ack() {
     assert!(!path.exists(), "ack MUST delete spool file after persist");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn concurrent_event_recovers_across_snapshot_compaction_and_receipt_commit_is_strict() {
+    use cordinary::pactium::{SnapshotApplyStatus, encode_hex};
+    use cordinary_client::{AppendReceipt, RoomInboundSnapshot};
+
+    let alice = make_party(31, MemberRole::StateAuthority);
+    let bob = make_party(32, MemberRole::Member);
+    let members = vec![alice.key.clone(), bob.key.clone()];
+    let room_id = [0x8c; 32];
+
+    let (alice_epoch, wrapped) =
+        EpochTreeState::create_genesis(room_id, members.clone(), &[0x41; 32]).unwrap();
+    let bob_epoch = EpochTreeState::join_from_wrapped(
+        room_id,
+        0,
+        members,
+        &bob.x25519_secret,
+        &bob.ml_kem_seed,
+        wrapped
+            .iter()
+            .find(|w| w.recipient_endpoint == bob.endpoint_id)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let mut alice_compactor = BlindRoomCompactor::new(alice_epoch.clone(), [0; 32]);
+    let mut bob_compactor = BlindRoomCompactor::new(bob_epoch, [0; 32]);
+
+    // Event 1 compacted into Snapshot 1; concurrent Event 2 references Event 1 as parent!
+    let ev1 = seal_room_event(
+        &alice_epoch,
+        [1; 16],
+        &[],
+        b"event-1-compacted",
+        &[0x11; 32],
+        [1; 12],
+        [2; 12],
+    )
+    .unwrap();
+    let h1 = compute_dag_event_hash(0, 1, &[], &ev1.payload_cid);
+    alice_compactor
+        .admit_and_open_event(h1, 1, &ev1, h1, true)
+        .unwrap();
+
+    let prep1 = alice_compactor
+        .prepare_snapshot(
+            [10; 16],
+            b"{\"snap\":1}",
+            &[("alice", &alice.ml_dsa_seed)],
+            &[0x51; 32],
+            [3; 12],
+            [4; 12],
+        )
+        .unwrap();
+
+    // R2A-P0-07: commit_snapshot_receipt MUST reject empty/mismatched receipts!
+    let empty_receipt = AppendReceipt {
+        event_hash: None,
+        state_root: None,
+        delivery_sequence: None,
+    };
+    assert!(
+        alice_compactor
+            .commit_snapshot_receipt(&prep1.snapshot, &prep1.covered_delta_cids, &empty_receipt)
+            .is_err(),
+        "empty station receipt MUST NOT advance compactor state"
+    );
+    let valid_receipt = AppendReceipt {
+        event_hash: Some(prep1.snapshot.snapshot_cid),
+        state_root: Some(prep1.snapshot.next_state_root),
+        delivery_sequence: Some(2),
+    };
+    alice_compactor
+        .commit_snapshot_receipt(&prep1.snapshot, &prep1.covered_delta_cids, &valid_receipt)
+        .expect("matched station receipt must advance compactor");
+
+    // R2B-P0-04: Bob syncs Snapshot 1 carrying compactedParentHashes = [h1], then receives concurrent ev2 (parent h1)!
+    let mut proof_val = serde_json::to_value(&prep1.proof).unwrap();
+    proof_val["compactedParentHashes"] = serde_json::json!([encode_hex(&h1)]);
+    let inbound_s1 = RoomInboundSnapshot {
+        epoch: prep1.snapshot.epoch,
+        prev_state_root: prep1.snapshot.prev_state_root,
+        delta_merkle_root: prep1.snapshot.delta_merkle_root,
+        next_state_root: prep1.snapshot.next_state_root,
+        snapshot_cid: prep1.snapshot.snapshot_cid,
+        encrypted_snapshot: prep1.snapshot.encode().unwrap(),
+        pactium_proof_json: serde_json::to_vec(&proof_val).unwrap(),
+    };
+    let resolver = |kid: &str| {
+        if kid == "alice" {
+            Some(alice.key.ml_dsa_87_public.clone())
+        } else {
+            None
+        }
+    };
+    let (plain, status) = bob_compactor
+        .verify_and_apply_inbound_snapshot(&inbound_s1, Some(&resolver), 1)
+        .expect("bob installs snapshot 1 with compactedParentHashes");
+    assert_eq!(plain, b"{\"snap\":1}");
+    assert_eq!(status, SnapshotApplyStatus::Advance { steps_verified: 1 });
+
+    // Concurrent ev2 whose parent is pruned h1 MUST be accepted cleanly (never MissingParents)!
+    let ev2 = seal_room_event(
+        &alice_epoch,
+        [2; 16],
+        &[h1],
+        b"event-2-concurrent-survivor",
+        &[0x22; 32],
+        [5; 12],
+        [6; 12],
+    )
+    .unwrap();
+    let h2 = compute_dag_event_hash(0, 2, &[h1], &ev2.payload_cid);
+    let opened_ev2 = bob_compactor
+        .admit_and_open_event(h2, 2, &ev2, prep1.snapshot.next_state_root, true)
+        .expect("concurrent event referencing compacted parent anchor must verify");
+    assert_eq!(opened_ev2, b"event-2-concurrent-survivor");
+
+    // Bogus unknown parent MUST still fail closed with MissingParents!
+    let ev_bad = seal_room_event(
+        &alice_epoch,
+        [3; 16],
+        &[[0xde; 32]],
+        b"orphan",
+        &[0x33; 32],
+        [7; 12],
+        [8; 12],
+    )
+    .unwrap();
+    let h_bad = compute_dag_event_hash(0, 3, &[[0xde; 32]], &ev_bad.payload_cid);
+    assert!(matches!(
+        bob_compactor.admit_and_open_event(h_bad, 3, &ev_bad, prep1.snapshot.next_state_root, true),
+        Err(RoomError::MissingParents(_))
+    ));
+}
