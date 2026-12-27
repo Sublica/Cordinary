@@ -2554,12 +2554,17 @@ where
     }
 }
 
+struct SnapshotBinding<'a> {
+    epoch: Option<u64>,
+    prev_state_root: &'a [u8; 32],
+    delta_merkle_root: &'a [u8; 32],
+    next_state_root: &'a [u8; 32],
+    snapshot_cid: &'a [u8; 32],
+}
+
 fn verify_snapshot_envelope_binding(
     envelope: &SignedEnvelope,
-    prev_state_root: &[u8; 32],
-    delta_merkle_root: &[u8; 32],
-    next_state_root: &[u8; 32],
-    snapshot_cid: &[u8; 32],
+    binding: SnapshotBinding<'_>,
     resolver: &KeyResolver<'_>,
     min_signers: usize,
 ) -> Result<(), Error> {
@@ -2569,14 +2574,19 @@ fn verify_snapshot_envelope_binding(
         return Err(validation(ErrorCode::UnknownProfile));
     }
     verify_signed_envelope(envelope, resolver, min_signers)?;
-    let prev_hex = encode_hex(prev_state_root);
-    let delta_hex = encode_hex(delta_merkle_root);
-    let next_hex = encode_hex(next_state_root);
-    let cid_hex = encode_hex(snapshot_cid);
+    let prev_hex = encode_hex(binding.prev_state_root);
+    let delta_hex = encode_hex(binding.delta_merkle_root);
+    let next_hex = encode_hex(binding.next_state_root);
+    let cid_hex = encode_hex(binding.snapshot_cid);
     let core_obj = envelope
         .core
         .as_object()
         .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+    if let Some(epoch) = binding.epoch
+        && core_obj.get("epoch").and_then(Value::as_u64) != Some(epoch)
+    {
+        return Err(validation(ErrorCode::ContentIdentityMismatch));
+    }
     let matches = core_obj.get("prevStateRoot").and_then(Value::as_str) == Some(prev_hex.as_str())
         && core_obj.get("deltaMerkleRoot").and_then(Value::as_str) == Some(delta_hex.as_str())
         && core_obj.get("nextStateRoot").and_then(Value::as_str) == Some(next_hex.as_str())
@@ -2623,6 +2633,7 @@ impl SnapshotEpochPolicy {
 
 fn verify_snapshot_proof_integrity(
     proof: &SnapshotConsistencyProof,
+    expected_epoch: Option<u64>,
     key_resolver: Option<&KeyResolver<'_>>,
     min_signers: usize,
 ) -> Result<(), Error> {
@@ -2647,10 +2658,13 @@ fn verify_snapshot_proof_integrity(
         };
         verify_snapshot_envelope_binding(
             envelope,
-            &proof.prev_state_root,
-            &proof.delta_merkle_root,
-            &proof.next_state_root,
-            &proof.snapshot_cid,
+            SnapshotBinding {
+                epoch: expected_epoch,
+                prev_state_root: &proof.prev_state_root,
+                delta_merkle_root: &proof.delta_merkle_root,
+                next_state_root: &proof.next_state_root,
+                snapshot_cid: &proof.snapshot_cid,
+            },
             resolver,
             min_signers.max(1),
         )?;
@@ -2797,10 +2811,13 @@ pub fn verify_snapshot_compacted_anchors(
             })?;
             verify_snapshot_envelope_binding(
                 env,
-                &proof.prev_state_root,
-                &proof.delta_merkle_root,
-                &proof.next_state_root,
-                &proof.snapshot_cid,
+                SnapshotBinding {
+                    epoch: None,
+                    prev_state_root: &proof.prev_state_root,
+                    delta_merkle_root: &proof.delta_merkle_root,
+                    next_state_root: &proof.next_state_root,
+                    snapshot_cid: &proof.snapshot_cid,
+                },
                 resolver,
                 effective_min_signers,
             )?;
@@ -2823,10 +2840,13 @@ pub fn verify_snapshot_compacted_anchors(
                 })?;
                 verify_snapshot_envelope_binding(
                     env,
-                    &header.prev_state_root,
-                    &header.delta_merkle_root,
-                    &header.next_state_root,
-                    &header.snapshot_cid,
+                    SnapshotBinding {
+                        epoch: Some(header.epoch),
+                        prev_state_root: &header.prev_state_root,
+                        delta_merkle_root: &header.delta_merkle_root,
+                        next_state_root: &header.next_state_root,
+                        snapshot_cid: &header.snapshot_cid,
+                    },
                     resolver,
                     effective_min_signers,
                 )?;
@@ -2883,10 +2903,13 @@ pub fn verify_snapshot_compacted_anchors_with_epoch_policy(
             let resolver = |key_id: &str| target_policy.resolve(key_id);
             verify_snapshot_envelope_binding(
                 env,
-                &proof.prev_state_root,
-                &proof.delta_merkle_root,
-                &proof.next_state_root,
-                &proof.snapshot_cid,
+                SnapshotBinding {
+                    epoch: Some(target_epoch),
+                    prev_state_root: &proof.prev_state_root,
+                    delta_merkle_root: &proof.delta_merkle_root,
+                    next_state_root: &proof.next_state_root,
+                    snapshot_cid: &proof.snapshot_cid,
+                },
                 &resolver,
                 target_policy.min_signers,
             )?;
@@ -2911,10 +2934,13 @@ pub fn verify_snapshot_compacted_anchors_with_epoch_policy(
                 let resolver = |key_id: &str| hdr_policy.resolve(key_id);
                 verify_snapshot_envelope_binding(
                     env,
-                    &header.prev_state_root,
-                    &header.delta_merkle_root,
-                    &header.next_state_root,
-                    &header.snapshot_cid,
+                    SnapshotBinding {
+                        epoch: Some(header.epoch),
+                        prev_state_root: &header.prev_state_root,
+                        delta_merkle_root: &header.delta_merkle_root,
+                        next_state_root: &header.next_state_root,
+                        snapshot_cid: &header.snapshot_cid,
+                    },
                     &resolver,
                     hdr_policy.min_signers,
                 )?;
@@ -2950,7 +2976,7 @@ pub fn verify_snapshot_consistency(
     key_resolver: Option<&KeyResolver<'_>>,
     min_signers: usize,
 ) -> Result<(), Error> {
-    verify_snapshot_proof_integrity(proof, key_resolver, min_signers)?;
+    verify_snapshot_proof_integrity(proof, None, key_resolver, min_signers)?;
     if proof.prev_state_root == *expected_prev_root || proof.next_state_root == *expected_prev_root
     {
         return Ok(());
@@ -2968,7 +2994,7 @@ pub fn verify_snapshot_header_chain(
     key_resolver: Option<&KeyResolver<'_>>,
     min_signers: usize,
 ) -> Result<SnapshotApplyStatus, Error> {
-    verify_snapshot_proof_integrity(target_proof, key_resolver, min_signers)?;
+    verify_snapshot_proof_integrity(target_proof, None, key_resolver, min_signers)?;
 
     if target_proof.next_state_root == *local_state_root {
         return Ok(SnapshotApplyStatus::AlreadyApplied);
@@ -3023,10 +3049,13 @@ pub fn verify_snapshot_header_chain(
             };
             verify_snapshot_envelope_binding(
                 envelope,
-                &header.prev_state_root,
-                &header.delta_merkle_root,
-                &header.next_state_root,
-                &header.snapshot_cid,
+                SnapshotBinding {
+                    epoch: Some(header.epoch),
+                    prev_state_root: &header.prev_state_root,
+                    delta_merkle_root: &header.delta_merkle_root,
+                    next_state_root: &header.next_state_root,
+                    snapshot_cid: &header.snapshot_cid,
+                },
                 resolver,
                 min_signers.max(1),
             )?;
@@ -3078,6 +3107,7 @@ pub fn verify_snapshot_header_chain_with_epoch_policy(
     let target_resolver = |key_id: &str| target_policy.resolve(key_id);
     verify_snapshot_proof_integrity(
         target_proof,
+        Some(target_epoch),
         Some(&target_resolver),
         target_policy.min_signers,
     )?;
@@ -3137,10 +3167,13 @@ pub fn verify_snapshot_header_chain_with_epoch_policy(
         let hdr_resolver = |key_id: &str| hdr_policy.resolve(key_id);
         verify_snapshot_envelope_binding(
             envelope,
-            &header.prev_state_root,
-            &header.delta_merkle_root,
-            &header.next_state_root,
-            &header.snapshot_cid,
+            SnapshotBinding {
+                epoch: Some(header.epoch),
+                prev_state_root: &header.prev_state_root,
+                delta_merkle_root: &header.delta_merkle_root,
+                next_state_root: &header.next_state_root,
+                snapshot_cid: &header.snapshot_cid,
+            },
             &hdr_resolver,
             hdr_policy.min_signers,
         )?;

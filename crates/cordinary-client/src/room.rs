@@ -1357,6 +1357,13 @@ impl BlindRoomCompactor {
         }
         let (proof, chain) = parse_snapshot_proof_with_chain(&inbound.pactium_proof_json)
             .map_err(RoomError::InvalidSnapshotProof)?;
+        if snapshot.prev_state_root != proof.prev_state_root
+            || snapshot.delta_merkle_root != proof.delta_merkle_root
+            || snapshot.next_state_root != proof.next_state_root
+            || snapshot.snapshot_cid != proof.snapshot_cid
+        {
+            return Err(RoomError::InvalidCommitment);
+        }
         let compacted_anchors = verify_snapshot_compacted_anchors_with_epoch_policy(
             &inbound.pactium_proof_json,
             &proof,

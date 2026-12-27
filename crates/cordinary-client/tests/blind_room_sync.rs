@@ -1224,6 +1224,7 @@ fn r4_p0_03_rejects_unsigned_anchors_and_verifies_historical_epoch_policies() {
     let e0_env = sign_envelope(
         ENVELOPE_DOMAIN_SNAPSHOT,
         serde_json::json!({
+            "epoch": 0,
             "prevStateRoot": encode_hex(&snap0.snapshot.prev_state_root),
             "deltaMerkleRoot": encode_hex(&snap0.snapshot.delta_merkle_root),
             "nextStateRoot": encode_hex(&snap0.snapshot.next_state_root),
@@ -1277,6 +1278,7 @@ fn r4_p0_03_rejects_unsigned_anchors_and_verifies_historical_epoch_policies() {
     let e1_env = sign_envelope(
         ENVELOPE_DOMAIN_SNAPSHOT,
         serde_json::json!({
+            "epoch": 1,
             "prevStateRoot": encode_hex(&snap1.snapshot.prev_state_root),
             "deltaMerkleRoot": encode_hex(&snap1.snapshot.delta_merkle_root),
             "nextStateRoot": encode_hex(&snap1.snapshot.next_state_root),
@@ -1335,11 +1337,112 @@ fn r4_p0_03_rejects_unsigned_anchors_and_verifies_historical_epoch_policies() {
         1 => Some(SnapshotEpochPolicy::new(e1_signers.clone(), 1)),
         _ => None,
     };
-    let mut bob_missing = BlindRoomCompactor::new(epoch1_at_1, [0; 32]);
+    let mut bob_missing = BlindRoomCompactor::new(epoch1_at_1.clone(), [0; 32]);
     assert!(
         bob_missing
             .verify_and_apply_inbound_snapshot_with_epoch_policy(&inbound_e1, &only_e1)
             .is_err(),
         "missing historical epoch policy must fail closed"
+    );
+
+    // R6 Item #1: Snapshot ciphertext A paired with valid proof for snapshot B
+    // MUST be rejected before anchor verification, decryption, or state advance.
+    let mut swapped_inbound = inbound_e1.clone();
+    swapped_inbound.epoch = 0;
+    swapped_inbound.prev_state_root = snap0.snapshot.prev_state_root;
+    swapped_inbound.delta_merkle_root = snap0.snapshot.delta_merkle_root;
+    swapped_inbound.next_state_root = snap0.snapshot.next_state_root;
+    swapped_inbound.snapshot_cid = snap0.snapshot.snapshot_cid;
+    swapped_inbound.encrypted_snapshot = snap0.snapshot.encode().unwrap();
+    let mut bob_swapped = BlindRoomCompactor::new(epoch0.clone(), [0; 32]);
+    assert!(
+        bob_swapped
+            .verify_and_apply_inbound_snapshot_with_epoch_policy(&swapped_inbound, &policy_by_epoch)
+            .is_err(),
+        "snapshot ciphertext diverging from proof roots MUST be rejected"
+    );
+    assert_eq!(bob_swapped.current_state_root(), [0; 32]);
+
+    // R6 Item #2: Header claiming epoch 0 whose signed envelope signs epoch 1
+    // (or omits epoch) MUST fail closed so it cannot pick a weaker historical policy.
+    let forged_epoch_env = sign_envelope(
+        ENVELOPE_DOMAIN_SNAPSHOT,
+        serde_json::json!({
+            "epoch": 1,
+            "prevStateRoot": encode_hex(&snap0.snapshot.prev_state_root),
+            "deltaMerkleRoot": encode_hex(&snap0.snapshot.delta_merkle_root),
+            "nextStateRoot": encode_hex(&snap0.snapshot.next_state_root),
+            "snapshotCid": encode_hex(&snap0.snapshot.snapshot_cid),
+            "compactedParentHashes": [encode_hex(&h1)],
+        }),
+        &[("alice-e0", &alice_e0.ml_dsa_seed)],
+    )
+    .unwrap();
+    let forged_epoch_header = SnapshotTransitionHeader {
+        epoch: 0,
+        prev_state_root: snap0.snapshot.prev_state_root,
+        delta_merkle_root: snap0.snapshot.delta_merkle_root,
+        next_state_root: snap0.snapshot.next_state_root,
+        snapshot_cid: snap0.snapshot.snapshot_cid,
+        delta_cids: vec![],
+        compacted_parent_hashes: vec![h1],
+        envelope: Some(forged_epoch_env),
+    };
+    let mut val_forged = serde_json::to_value(&proof_e1).unwrap();
+    val_forged["headerChain"] = serde_json::to_value(&[forged_epoch_header]).unwrap();
+    val_forged["compactedParentHashes"] = serde_json::json!([encode_hex(&h1), encode_hex(&h2)]);
+    let inbound_forged_epoch = RoomInboundSnapshot {
+        pactium_proof_json: serde_json::to_vec(&val_forged).unwrap(),
+        ..inbound_e1.clone()
+    };
+    let mut bob_forged_epoch = BlindRoomCompactor::new(epoch1_at_1.clone(), [0; 32]);
+    assert!(
+        bob_forged_epoch
+            .verify_and_apply_inbound_snapshot_with_epoch_policy(
+                &inbound_forged_epoch,
+                &policy_by_epoch
+            )
+            .is_err(),
+        "header with mismatched signed epoch MUST be rejected"
+    );
+
+    let omitted_epoch_env = sign_envelope(
+        ENVELOPE_DOMAIN_SNAPSHOT,
+        serde_json::json!({
+            "prevStateRoot": encode_hex(&snap0.snapshot.prev_state_root),
+            "deltaMerkleRoot": encode_hex(&snap0.snapshot.delta_merkle_root),
+            "nextStateRoot": encode_hex(&snap0.snapshot.next_state_root),
+            "snapshotCid": encode_hex(&snap0.snapshot.snapshot_cid),
+            "compactedParentHashes": [encode_hex(&h1)],
+        }),
+        &[("alice-e0", &alice_e0.ml_dsa_seed)],
+    )
+    .unwrap();
+    let omitted_epoch_header = SnapshotTransitionHeader {
+        epoch: 0,
+        prev_state_root: snap0.snapshot.prev_state_root,
+        delta_merkle_root: snap0.snapshot.delta_merkle_root,
+        next_state_root: snap0.snapshot.next_state_root,
+        snapshot_cid: snap0.snapshot.snapshot_cid,
+        delta_cids: vec![],
+        compacted_parent_hashes: vec![h1],
+        envelope: Some(omitted_epoch_env),
+    };
+    let mut val_omitted = serde_json::to_value(&proof_e1).unwrap();
+    val_omitted["headerChain"] = serde_json::to_value(&[omitted_epoch_header]).unwrap();
+    val_omitted["compactedParentHashes"] = serde_json::json!([encode_hex(&h1), encode_hex(&h2)]);
+    let inbound_omitted_epoch = RoomInboundSnapshot {
+        pactium_proof_json: serde_json::to_vec(&val_omitted).unwrap(),
+        ..inbound_e1
+    };
+    let mut bob_omitted_epoch = BlindRoomCompactor::new(epoch1_at_1, [0; 32]);
+    assert!(
+        bob_omitted_epoch
+            .verify_and_apply_inbound_snapshot_with_epoch_policy(
+                &inbound_omitted_epoch,
+                &policy_by_epoch
+            )
+            .is_err(),
+        "header with omitted signed epoch MUST be rejected"
     );
 }

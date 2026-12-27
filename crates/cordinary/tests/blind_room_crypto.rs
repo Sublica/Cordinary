@@ -487,6 +487,7 @@ fn epoch_transition_quorum_64_cap_header_chain_and_parent_canonicalization() {
     let e1 = sign_envelope(
         ENVELOPE_DOMAIN_SNAPSHOT,
         serde_json::json!({
+            "epoch": 0,
             "prevStateRoot": encode_hex(&s1.prev_state_root),
             "deltaMerkleRoot": encode_hex(&s1.delta_merkle_root),
             "nextStateRoot": encode_hex(&s1.next_state_root),

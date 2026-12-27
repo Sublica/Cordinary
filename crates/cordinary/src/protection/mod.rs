@@ -389,7 +389,7 @@ impl RatchetState {
         }
         let fresh_public = custody
             .x25519_public(CustodyRef::Staged(fresh_private))
-            .map_err(|_| record_error(ErrorCode::RecordAuthentication))?;
+            .map_err(custody_error)?;
         let (root, chain) = dh_step(
             provider,
             custody,
@@ -563,7 +563,7 @@ impl RatchetState {
             fresh_private.ok_or_else(|| record_error(ErrorCode::InvalidTransition))?;
         let fresh_public = custody
             .x25519_public(CustodyRef::Staged(fresh_private))
-            .map_err(|_| record_error(ErrorCode::RecordAuthentication))?;
+            .map_err(custody_error)?;
         let mut next = self.clone();
         if previous_distance != 0 {
             let mut previous_chain = self
@@ -639,9 +639,7 @@ fn dh_step<P: Provider, C: KeyCustody>(
     direction: Direction,
     context: &[u8; 32],
 ) -> Result<([u8; 32], [u8; 32]), Error> {
-    let shared = custody
-        .x25519(private, public)
-        .map_err(|_| record_error(ErrorCode::RecordAuthentication))?;
+    let shared = custody.x25519(private, public).map_err(custody_error)?;
     let mut next_root = [0; 32];
     provider.hkdf_sha256(
         root,
@@ -918,6 +916,14 @@ const fn record_error(code: ErrorCode) -> Error {
     Error::terminal(code, Stage::Validation)
 }
 
+const fn custody_error(error: Error) -> Error {
+    if matches!(error.code, ErrorCode::AuthenticationFailed) {
+        record_error(ErrorCode::RecordAuthentication)
+    } else {
+        error
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HybridSecrets, RatchetState, Secret};
@@ -1074,7 +1080,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             (error.code, error.stage, error.retryable),
-            (ErrorCode::RecordAuthentication, Stage::Validation, false)
+            (ErrorCode::Deleted, Stage::Commit, true)
         );
         assert_eq!(responder.local_private_handle().custody_token(), 2);
     }
@@ -1142,6 +1148,55 @@ mod tests {
             .receive(&provider, &custody, &delayed, None)
             .unwrap();
         assert_eq!(recovered, b"old-one");
+    }
+
+    #[test]
+    fn receive_preserves_local_custody_failure_instead_of_record_authentication() {
+        let provider = RustCryptoProvider;
+        let (mut custody, initiator, responder) = pair();
+        let (initiator, first) = initiator.send(&provider, b"hello").unwrap();
+        let (responder, _) = responder
+            .receive(&provider, &custody, &first, None)
+            .unwrap();
+        let responder = responder
+            .bootstrap_responder(
+                &provider,
+                &custody,
+                &StagedSecretHandle::from_custody_token(3),
+            )
+            .unwrap();
+        let (_, response) = responder.send(&provider, b"reply").unwrap();
+
+        // Failing staged x25519_public preserves local custody failure (retryable Deleted/Commit).
+        custody.fail_x25519_public = Some(4);
+        let pub_err = initiator
+            .receive(
+                &provider,
+                &custody,
+                &response,
+                Some(&StagedSecretHandle::from_custody_token(4)),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (pub_err.code, pub_err.stage, pub_err.retryable),
+            (ErrorCode::Deleted, Stage::Commit, true)
+        );
+
+        // Failing custody x25519 preserves local ProviderFailure/Provider instead of downgrading.
+        custody.fail_x25519_public = None;
+        custody.keys.remove(&1);
+        let dh_err = initiator
+            .receive(
+                &provider,
+                &custody,
+                &response,
+                Some(&StagedSecretHandle::from_custody_token(4)),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (dh_err.code, dh_err.stage, dh_err.retryable),
+            (ErrorCode::ProviderFailure, Stage::Provider, false)
+        );
     }
 
     #[test]
