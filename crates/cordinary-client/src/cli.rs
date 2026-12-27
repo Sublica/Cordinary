@@ -1416,4 +1416,143 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn p1_04_file_custody_refuses_low_order_dh_packet_and_delivers_next_valid_packet() {
+        let root = std::env::temp_dir().join(format!(
+            "cordinary-p1-04-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let responder_dir = root.join("responder");
+        let initiator_dir = root.join("initiator");
+        let spool_dir = root.join("spool");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&responder_dir).unwrap();
+        std::fs::create_dir_all(&initiator_dir).unwrap();
+        std::fs::create_dir_all(&spool_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let bundle_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/v1/cordinary.bundle.json");
+        let bundle_bytes = std::fs::read(&bundle_path).expect("cordinary.bundle.json exists");
+        let line = AuthorityBundle::new(&bundle_bytes)
+            .admit()
+            .expect("bundle verifies");
+        let clock = SystemClock;
+        let consumer = EndpointConsumer::new();
+        let r_custody = FileCustody::open(&responder_dir, RustCryptoProvider).unwrap();
+        let mut i_custody = FileCustody::open(&initiator_dir, RustCryptoProvider).unwrap();
+        let mut r_custody_mut = r_custody.clone();
+        let r_id = LocalIdentity::mint(&mut r_custody_mut).unwrap();
+        let i_id = LocalIdentity::mint(&mut i_custody).unwrap();
+        let mut responder =
+            ResponderDrive::open(&responder_dir, line.clone(), r_custody, RustCryptoProvider)
+                .unwrap();
+        let mut initiator =
+            InitiatorDrive::open(&initiator_dir, line, i_custody, RustCryptoProvider).unwrap();
+
+        let now = clock.now_unix_seconds().unwrap();
+        let offer = responder
+            .issue_offer(
+                &r_id,
+                [93; 32],
+                HandleToken::from_bytes([0x51; 32]),
+                1,
+                now - 60,
+                now + 3_600,
+            )
+            .unwrap();
+        let offer = PairingOffer::decode(&offer.encode().unwrap()).unwrap();
+        let submission = initiator
+            .begin(
+                &consumer,
+                &i_id,
+                [94; 32],
+                &offer,
+                HandleToken::from_bytes([0x52; 32]),
+                &StaticTrust::for_identity(&offer.identity),
+                &clock,
+            )
+            .unwrap();
+        let mut r_trust = StaticTrust::new();
+        r_trust.register(i_id.public().clone());
+        let session_handle = HandleToken::from_bytes([0x53; 32]);
+        let (reply, _, _) = responder
+            .accept(
+                &consumer,
+                i_id.public().clone(),
+                &r_id,
+                [93; 32],
+                &r_trust,
+                session_handle,
+                &submission,
+                &clock,
+            )
+            .unwrap();
+        initiator.finish(&reply.encode().unwrap()).unwrap();
+
+        let mut carrier = VecCarrier(Vec::new());
+        let pending = initiator
+            .endpoint()
+            .unwrap()
+            .send_record(b"valid-after-bad-dh", None)
+            .unwrap();
+        initiator
+            .endpoint()
+            .unwrap()
+            .dispatch_pending(pending, &mut carrier, &mut IgnoreEffects)
+            .unwrap();
+        initiator.persist().unwrap();
+        let valid_packet = carrier.0.remove(0);
+
+        // Craft a packet with a low-order all-zero X25519 peer DH public key:
+        // header format is CBOR map { 1: bstr(32), 2: uint(pn), 3: uint(n) }.
+        // Replacing the 32-byte DH key in the valid packet triggers permanent
+        // AuthenticationFailed inside FileCustody::x25519 (NOT Unavailable).
+        let mut bad_dh_packet = valid_packet.clone();
+        let mut replaced = false;
+        if let Some(pos) = bad_dh_packet.windows(2).position(|w| w == [0x58, 0x20]) {
+            bad_dh_packet[pos + 2..pos + 34].fill(0);
+            replaced = true;
+        }
+        assert!(replaced, "expected 32-byte X25519 DH key in ratchet header");
+
+        let mut spool = Spool::open(&spool_dir).unwrap();
+        assert!(matches!(
+            spool.accept(1, session_handle, &bad_dh_packet),
+            Verdict::Done
+        ));
+        assert!(matches!(
+            spool.accept(2, session_handle, &valid_packet),
+            Verdict::Done
+        ));
+        let stored = spool.stored(session_handle).unwrap();
+        assert_eq!(stored.len(), 2);
+
+        let mut stdout = Vec::new();
+        let (received, refused) = process_spool_batch(
+            &mut responder,
+            &spool,
+            &stored,
+            Some(out_dir.clone()),
+            &mut stdout,
+        )
+        .expect("low-order DH packet must be refused without stalling ordered spool");
+        assert_eq!(received, 1);
+        assert_eq!(refused, 1);
+        assert!(spool.stored(session_handle).unwrap().is_empty());
+
+        let refused_dir = spool_dir.join(session_handle.as_text()).join("refused");
+        assert_eq!(std::fs::read_dir(refused_dir).unwrap().count(), 1);
+        let got: Vec<Vec<u8>> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(got, vec![b"valid-after-bad-dh".to_vec()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

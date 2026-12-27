@@ -619,6 +619,12 @@ trait PortFailureIntoError {
 
 impl PortFailureIntoError for Error {
     fn of_port_failure(failure: PortFailure) -> Self {
+        if matches!(failure, PortFailure::AuthenticationFailed) {
+            return Self::terminal(
+                crate::ErrorCode::AuthenticationFailed,
+                crate::Stage::Validation,
+            );
+        }
         let stage = crate::Stage::Provider;
         if failure.retryable() {
             return Self::retryable(crate::ErrorCode::ProviderFailure, stage);
@@ -628,8 +634,9 @@ impl PortFailureIntoError for Error {
                 PortFailure::Unavailable => crate::ErrorCode::ProviderFailure,
                 PortFailure::Conflict => crate::ErrorCode::Conflict,
                 PortFailure::BoundExceeded => crate::ErrorCode::BoundExceeded,
-                // An uncertain outcome is retryable and returned above.
+                // Uncertain and AuthenticationFailed are returned above.
                 PortFailure::Uncertain => crate::ErrorCode::ProviderFailure,
+                PortFailure::AuthenticationFailed => crate::ErrorCode::AuthenticationFailed,
             },
             stage,
         )

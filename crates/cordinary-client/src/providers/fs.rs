@@ -559,6 +559,14 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+fn map_crypto_error(error: cordinary::error::Error) -> PortFailure {
+    match error.code {
+        cordinary::ErrorCode::AuthenticationFailed => PortFailure::AuthenticationFailed,
+        cordinary::ErrorCode::BoundExceeded => PortFailure::BoundExceeded,
+        _ => PortFailure::Unavailable,
+    }
+}
+
 impl<P> crate::ports::KeyCustody for FileCustody<P>
 where
     P: AgreementProvider + SignatureProvider,
@@ -628,7 +636,7 @@ where
         );
         self.provider
             .x25519(&private, public)
-            .map_err(|_| PortFailure::Unavailable)
+            .map_err(map_crypto_error)
     }
 
     fn ml_kem_768_public(&self, handle: CustodyHandle) -> Result<Vec<u8>, PortFailure> {
@@ -654,7 +662,7 @@ where
         );
         self.provider
             .ml_kem_768_encapsulate(public, &seed)
-            .map_err(|_| PortFailure::Unavailable)
+            .map_err(map_crypto_error)
     }
 
     fn ml_kem_768_decapsulate(
@@ -670,7 +678,7 @@ where
         );
         self.provider
             .ml_kem_768_decapsulate(&seed, ciphertext)
-            .map_err(|_| PortFailure::Unavailable)
+            .map_err(map_crypto_error)
     }
 
     fn abort_x25519(&mut self, staged: CustodyHandle) {

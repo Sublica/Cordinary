@@ -46,6 +46,11 @@ pub enum PortFailure {
     /// A protocol bound would be exceeded. Mirrors `Revision::successor`
     /// (`src/state/mod.rs`).
     BoundExceeded,
+    /// Peer cryptographic input was permanently rejected (for example a
+    /// low-order X25519 peer public key or malformed ML-KEM ciphertext).
+    /// Distinct from [`Self::Unavailable`] so invalid packets are refused
+    /// instead of stalling ordered delivery on a local custody outage.
+    AuthenticationFailed,
 }
 
 impl PortFailure {
@@ -63,6 +68,7 @@ impl fmt::Display for PortFailure {
             Self::Uncertain => "uncertain",
             Self::Conflict => "conflict",
             Self::BoundExceeded => "bound exceeded",
+            Self::AuthenticationFailed => "authentication failed",
         };
         formatter.write_str(text)
     }
@@ -567,6 +573,7 @@ mod tests {
             PortFailure::Unavailable,
             PortFailure::Conflict,
             PortFailure::BoundExceeded,
+            PortFailure::AuthenticationFailed,
         ] {
             assert!(!failure.retryable());
         }
