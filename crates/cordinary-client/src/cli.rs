@@ -43,8 +43,7 @@ use crate::inbound::EndpointConsumer;
 use crate::ports::Clock;
 use crate::providers::FileCustody;
 use crate::runtime::{
-    EndpointSink, LoopExit, PacketSink, ReconnectPolicy, Spool, Verdict, drain_pending,
-    receive_loop,
+    LoopExit, PacketSink, ReconnectPolicy, Spool, Verdict, drain_pending, receive_loop,
 };
 use crate::session::{
     InitiatorDrive, LocalIdentity, PairingOffer, ResponderDrive, StaticTrust, SystemClock,
@@ -612,15 +611,6 @@ fn finish(options: &Options, out: &mut impl Write) -> Result<(), String> {
 
 /// No-op sink passed to `EndpointSink::with_deferred_release()` during spool
 /// reading; real delivery runs only after pending plaintexts are checkpointed (`P0-07`).
-#[derive(Default)]
-struct BufferedPlaintextSink;
-
-impl PlaintextReceiver for BufferedPlaintextSink {
-    fn release(&mut self, _plaintext: &[u8]) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
 /// The caller's plaintext receiver: each released record lands in
 /// `dir/<digest>.record`, or raw on the command's writer.
 struct PlaintextSink<'a> {
@@ -641,7 +631,10 @@ impl PlaintextReceiver for PlaintextSink<'_> {
                 )
                 .map_err(|_| failed())
             }
-            None => self.out.write_all(plaintext).map_err(|_| failed()),
+            None => {
+                self.out.write_all(plaintext).map_err(|_| failed())?;
+                self.out.flush().map_err(|_| failed())
+            }
         }
     }
 }
@@ -844,62 +837,14 @@ fn record_read(options: &Options, out: &mut impl Write) -> Result<(), String> {
     match options.require("role")?.as_str() {
         "responder" => {
             let mut drive = responder_drive(options)?;
-            let custody = drive.custody_mut().clone();
-            let (pending_ids, refused, dispositions) = read_spool(
-                drive
-                    .endpoint()
-                    .map_err(|refusal| format!("endpoint: {refusal}"))?,
-                custody,
-                &spool,
-                &stored,
-            )?;
-            // P0-07: Persist pending plaintexts BEFORE releasing/settling them,
-            // then persist settlement BEFORE acknowledging/deleting spool files.
-            drive
-                .persist()
-                .map_err(|refusal| format!("persist: {refusal}"))?;
-            let received = pending_ids.len();
-            release_pending_batch(
-                drive
-                    .endpoint()
-                    .map_err(|refusal| format!("endpoint: {refusal}"))?,
-                &pending_ids,
-                sink_dir,
-                out,
-            )?;
-            drive
-                .persist()
-                .map_err(|refusal| format!("persist: {refusal}"))?;
-            ack_spool(&spool, &dispositions)?;
+            let (received, refused) =
+                process_spool_batch(&mut drive, &spool, &stored, sink_dir, out)?;
             report(out, received, refused)
         }
         "initiator" => {
             let mut drive = initiator_drive(options)?;
-            let custody = drive.custody_mut().clone();
-            let (pending_ids, refused, dispositions) = read_spool(
-                drive
-                    .endpoint()
-                    .map_err(|refusal| format!("endpoint: {refusal}"))?,
-                custody,
-                &spool,
-                &stored,
-            )?;
-            drive
-                .persist()
-                .map_err(|refusal| format!("persist: {refusal}"))?;
-            let received = pending_ids.len();
-            release_pending_batch(
-                drive
-                    .endpoint()
-                    .map_err(|refusal| format!("endpoint: {refusal}"))?,
-                &pending_ids,
-                sink_dir,
-                out,
-            )?;
-            drive
-                .persist()
-                .map_err(|refusal| format!("persist: {refusal}"))?;
-            ack_spool(&spool, &dispositions)?;
+            let (received, refused) =
+                process_spool_batch(&mut drive, &spool, &stored, sink_dir, out)?;
             report(out, received, refused)
         }
         other => Err(format!("unknown --role {other}")),
@@ -911,75 +856,307 @@ fn report(out: &mut impl Write, received: usize, refused: usize) -> Result<(), S
         .map_err(|error| error.to_string())
 }
 
-type SpoolDispositions = Vec<(PathBuf, bool)>;
-type SpoolReadBatch = (Vec<cordinary::state::PendingId>, usize, SpoolDispositions);
+/// Processes each spool packet through the complete durable lifecycle before
+/// advancing to the next packet (`R4-P0-07`):
+/// `receive -> persist pending checkpoint -> write & flush output -> release/settle -> persist settled checkpoint -> ack spool`.
+///
+/// Processing one packet at a time guarantees `PendingKind::Plaintext(_)` from
+/// packet #1 is released and settled before packet #2 enters `receive_record`,
+/// preventing deterministic refusal of multi-packet spool batches.
+trait DriveOps {
+    fn persist_checkpoint(&self) -> Result<(), String>;
+    fn receive_one(
+        &mut self,
+        packet: &[u8],
+        fresh: Option<cordinary::state::StagedSecretHandle<cordinary::state::X25519Private>>,
+    ) -> Result<cordinary::state::PendingId, cordinary::error::Error>;
+    fn release_one(
+        &mut self,
+        pending: cordinary::state::PendingId,
+        sink: &mut PlaintextSink<'_>,
+    ) -> Result<(), String>;
+    fn custody_clone(&self) -> FileCustody<RustCryptoProvider>;
+}
 
-fn read_spool<R, C, S>(
-    endpoint: &mut cordinary::endpoint::Endpoint<R, RustCryptoProvider, C, S>,
-    mut custody: FileCustody<RustCryptoProvider>,
+impl DriveOps for crate::session::ResponderDrive<RustCryptoProvider> {
+    fn persist_checkpoint(&self) -> Result<(), String> {
+        self.persist()
+            .map_err(|refusal| format!("persist: {refusal}"))
+    }
+    fn receive_one(
+        &mut self,
+        packet: &[u8],
+        fresh: Option<cordinary::state::StagedSecretHandle<cordinary::state::X25519Private>>,
+    ) -> Result<cordinary::state::PendingId, cordinary::error::Error> {
+        self.endpoint()
+            .map_err(|_| {
+                cordinary::error::Error::terminal(
+                    crate::ErrorCode::ProviderFailure,
+                    crate::Stage::Provider,
+                )
+            })?
+            .receive_record(packet, fresh)
+    }
+    fn release_one(
+        &mut self,
+        pending: cordinary::state::PendingId,
+        sink: &mut PlaintextSink<'_>,
+    ) -> Result<(), String> {
+        self.endpoint()
+            .map_err(|refusal| format!("endpoint: {refusal}"))?
+            .release_pending_plaintext(pending, sink)
+            .map_err(|error| format!("plaintext output: {error}"))
+    }
+    fn custody_clone(&self) -> FileCustody<RustCryptoProvider> {
+        self.custody().clone()
+    }
+}
+
+impl DriveOps for crate::session::InitiatorDrive<RustCryptoProvider> {
+    fn persist_checkpoint(&self) -> Result<(), String> {
+        self.persist()
+            .map_err(|refusal| format!("persist: {refusal}"))
+    }
+    fn receive_one(
+        &mut self,
+        packet: &[u8],
+        fresh: Option<cordinary::state::StagedSecretHandle<cordinary::state::X25519Private>>,
+    ) -> Result<cordinary::state::PendingId, cordinary::error::Error> {
+        self.endpoint()
+            .map_err(|_| {
+                cordinary::error::Error::terminal(
+                    crate::ErrorCode::ProviderFailure,
+                    crate::Stage::Provider,
+                )
+            })?
+            .receive_record(packet, fresh)
+    }
+    fn release_one(
+        &mut self,
+        pending: cordinary::state::PendingId,
+        sink: &mut PlaintextSink<'_>,
+    ) -> Result<(), String> {
+        self.endpoint()
+            .map_err(|refusal| format!("endpoint: {refusal}"))?
+            .release_pending_plaintext(pending, sink)
+            .map_err(|error| format!("plaintext output: {error}"))
+    }
+    fn custody_clone(&self) -> FileCustody<RustCryptoProvider> {
+        self.custody().clone()
+    }
+}
+
+fn process_spool_batch<D: DriveOps>(
+    drive: &mut D,
     spool: &Spool,
     stored: &[(u64, PathBuf)],
-) -> Result<SpoolReadBatch, String>
-where
-    R: cordinary::endpoint::Role,
-    C: cordinary::state::KeyCustody,
-    S: cordinary::state::AtomicState<cordinary::endpoint::EndpointState>,
-{
-    // A peer's first send rotates the DH ratchet — every record may need a
-    // fresh staged X25519 from the endpoint's own custody (shared handle).
-    let fresh = move || {
-        custody
+    sink_dir: Option<PathBuf>,
+    out: &mut dyn Write,
+) -> Result<(usize, usize), String> {
+    let mut received = 0_usize;
+    let mut refused = 0_usize;
+    for (_seq, path) in stored {
+        let packet = spool
+            .peek(path)
+            .map_err(|error| format!("{path:?}: {error}"))?;
+        let mut custody = drive.custody_clone();
+        let fresh = custody
             .stage(crate::ports::CustodyPurpose::X25519Private)
             .ok()
             .map(|handle| {
                 cordinary::state::StagedSecretHandle::<cordinary::state::X25519Private>::from_custody_token(
                     handle.custody_token(),
                 )
-            })
-    };
-    let mut sink =
-        EndpointSink::with_fresh(endpoint, BufferedPlaintextSink, fresh).with_deferred_release();
-    let mut dispositions = Vec::with_capacity(stored.len());
-    for (seq, path) in stored {
-        let packet = spool
-            .peek(path)
-            .map_err(|error| format!("{path:?}: {error}"))?;
-        let refused_before = sink.refused().len();
-        // `EndpointSink::accept` ignores the handle; a fixed placeholder
-        // token keeps the call well-formed without drawing entropy.
-        sink.accept(*seq, HandleToken::from_bytes([0_u8; 32]), &packet);
-        dispositions.push((path.clone(), sink.refused().len() > refused_before));
+            });
+        let outcome = drive.receive_one(&packet, fresh);
+        match outcome {
+            Ok(pending) => {
+                // 1. Persist pending plaintext + updated ratchet checkpoint BEFORE
+                //    releasing plaintext or deleting the replaced private key.
+                drive.persist_checkpoint()?;
+                // 2. Write & flush plaintext and settle the pending item.
+                let mut sink = PlaintextSink {
+                    dir: sink_dir.clone(),
+                    out,
+                };
+                drive.release_one(pending, &mut sink)?;
+                // 3. Persist settled checkpoint BEFORE acknowledging the spool file.
+                drive.persist_checkpoint()?;
+                spool
+                    .ack(path, false)
+                    .map_err(|error| format!("spool: {error}"))?;
+                received += 1;
+            }
+            Err(_) => {
+                spool
+                    .ack(path, true)
+                    .map_err(|error| format!("spool: {error}"))?;
+                refused += 1;
+            }
+        }
     }
-    let pending_ids = sink.received().to_vec();
-    let refused_len = sink.refused().len();
-    Ok((pending_ids, refused_len, dispositions))
+    Ok((received, refused))
 }
 
-fn release_pending_batch<R, C, S>(
-    endpoint: &mut cordinary::endpoint::Endpoint<R, RustCryptoProvider, C, S>,
-    pending_ids: &[cordinary::state::PendingId],
-    sink_dir: Option<PathBuf>,
-    out: &mut dyn Write,
-) -> Result<(), String>
-where
-    R: cordinary::endpoint::Role,
-    C: cordinary::state::KeyCustody,
-    S: cordinary::state::AtomicState<cordinary::endpoint::EndpointState>,
-{
-    let mut sink = PlaintextSink { dir: sink_dir, out };
-    for pending in pending_ids {
-        endpoint
-            .release_pending_plaintext(*pending, &mut sink)
-            .map_err(|error| format!("plaintext output: {error}"))?;
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cordinary::artifact::AuthorityBundle;
+    use cordinary::state::{ApplicationEffects, PacketCarrier};
 
-fn ack_spool(spool: &Spool, dispositions: &[(PathBuf, bool)]) -> Result<(), String> {
-    for (path, refused_file) in dispositions {
-        spool
-            .ack(path, *refused_file)
-            .map_err(|error| format!("spool: {error}"))?;
+    struct VecCarrier(Vec<Vec<u8>>);
+    impl PacketCarrier for VecCarrier {
+        fn send(&mut self, packet: &[u8]) -> Result<(), Error> {
+            self.0.push(packet.to_vec());
+            Ok(())
+        }
     }
-    Ok(())
+    struct IgnoreEffects;
+    impl ApplicationEffects for IgnoreEffects {
+        fn apply(&mut self, _effect: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn r4_p0_07_multi_packet_spool_batch_delivers_all_three_with_zero_refused() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "cordinary-cli-spool-r4-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let responder_dir = root.join("responder");
+        let initiator_dir = root.join("initiator");
+        let spool_dir = root.join("spool");
+        let out_dir = root.join("out");
+        for d in [&responder_dir, &initiator_dir, &spool_dir, &out_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let bundle_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/v1/cordinary.bundle.json");
+        let bundle_bytes = std::fs::read(&bundle_path).expect("cordinary.bundle.json exists");
+        let line = AuthorityBundle::new(&bundle_bytes)
+            .admit()
+            .expect("bundle verifies");
+
+        let consumer = EndpointConsumer::new();
+        let clock = SystemClock;
+        let responder_authority = [81; 32];
+        let initiator_authority = [82; 32];
+        let mut r_custody = FileCustody::open(&responder_dir, RustCryptoProvider).unwrap();
+        let mut i_custody = FileCustody::open(&initiator_dir, RustCryptoProvider).unwrap();
+        let r_id = LocalIdentity::mint(&mut r_custody).unwrap();
+        let i_id = LocalIdentity::mint(&mut i_custody).unwrap();
+        let mut responder =
+            ResponderDrive::open(&responder_dir, line.clone(), r_custody, RustCryptoProvider)
+                .unwrap();
+        let mut initiator =
+            InitiatorDrive::open(&initiator_dir, line, i_custody, RustCryptoProvider).unwrap();
+
+        let now = clock.now_unix_seconds().unwrap();
+        let offer = responder
+            .issue_offer(
+                &r_id,
+                responder_authority,
+                HandleToken::from_bytes([0x11; 32]),
+                1,
+                now - 60,
+                now + 3_600,
+            )
+            .unwrap();
+        let offer = PairingOffer::decode(&offer.encode().unwrap()).unwrap();
+        let submission = initiator
+            .begin(
+                &consumer,
+                &i_id,
+                initiator_authority,
+                &offer,
+                HandleToken::from_bytes([0x22; 32]),
+                &StaticTrust::for_identity(&offer.identity),
+                &clock,
+            )
+            .unwrap();
+        let mut r_trust = StaticTrust::new();
+        r_trust.register(i_id.public().clone());
+        let session_handle = HandleToken::from_bytes([0x33; 32]);
+        let (reply, _session, _facts) = responder
+            .accept(
+                &consumer,
+                i_id.public().clone(),
+                &r_id,
+                responder_authority,
+                &r_trust,
+                session_handle,
+                &submission,
+                &clock,
+            )
+            .unwrap();
+        let (_accept, _handle) = initiator.finish(&reply.encode().unwrap()).unwrap();
+
+        let payloads: [&[u8]; 3] = [b"pkt-one", b"pkt-two", b"pkt-three"];
+        let mut carrier = VecCarrier(Vec::new());
+        for payload in payloads {
+            let pending = initiator
+                .endpoint()
+                .unwrap()
+                .send_record(payload, None)
+                .unwrap();
+            initiator
+                .endpoint()
+                .unwrap()
+                .dispatch_pending(pending, &mut carrier, &mut IgnoreEffects)
+                .unwrap();
+            initiator.persist().unwrap();
+        }
+        assert_eq!(carrier.0.len(), 3);
+
+        let mut spool = Spool::open(&spool_dir).unwrap();
+        for (idx, packet) in carrier.0.iter().enumerate() {
+            assert!(matches!(
+                spool.accept((idx + 1) as u64, session_handle, packet),
+                Verdict::Done
+            ));
+        }
+        let stored = spool.stored(session_handle).unwrap();
+        assert_eq!(stored.len(), 3);
+
+        let mut stdout = Vec::new();
+        let (received, refused) = process_spool_batch(
+            &mut responder,
+            &spool,
+            &stored,
+            Some(out_dir.clone()),
+            &mut stdout,
+        )
+        .expect("3-packet spool batch must succeed");
+        assert_eq!(received, 3);
+        assert_eq!(refused, 0);
+
+        let mut got_payloads: Vec<Vec<u8>> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        got_payloads.sort();
+        assert_eq!(
+            got_payloads,
+            vec![
+                b"pkt-one".to_vec(),
+                b"pkt-three".to_vec(),
+                b"pkt-two".to_vec()
+            ]
+        );
+
+        assert!(spool.stored(session_handle).unwrap().is_empty());
+        let refused_dir = spool_dir.join(session_handle.as_text()).join("refused");
+        let refused_count = if refused_dir.is_dir() {
+            std::fs::read_dir(refused_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(refused_count, 0, "refused/ must contain 0 files");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

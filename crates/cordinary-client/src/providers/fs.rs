@@ -11,7 +11,7 @@
 //! product keystore: consumers with a real custody requirement implement
 //! [`crate::ports::KeyCustody`] themselves.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -97,6 +97,8 @@ pub struct FileCustody<P> {
     table: Rc<RefCell<Table>>,
     index: PathBuf,
     provider: Rc<P>,
+    defer_deletes: Rc<Cell<bool>>,
+    pending_deletes: Rc<RefCell<Vec<CustodyHandle>>>,
 }
 
 impl<P> Clone for FileCustody<P> {
@@ -105,6 +107,8 @@ impl<P> Clone for FileCustody<P> {
             table: Rc::clone(&self.table),
             index: self.index.clone(),
             provider: Rc::clone(&self.provider),
+            defer_deletes: Rc::clone(&self.defer_deletes),
+            pending_deletes: Rc::clone(&self.pending_deletes),
         }
     }
 }
@@ -125,7 +129,44 @@ impl<P> FileCustody<P> {
             table: Rc::new(RefCell::new(table)),
             index,
             provider: Rc::new(provider),
+            defer_deletes: Rc::new(Cell::new(false)),
+            pending_deletes: Rc::new(RefCell::new(Vec::new())),
         })
+    }
+
+    /// Defers `KeyMutation::Delete` persistence until [`Self::flush_deferred_deletes`]
+    /// is called after the paired endpoint checkpoint has been atomically written
+    /// and fsynced (`R4-P0-07`). Prevents bricking the endpoint if the process
+    /// crashes between ratchet rotation and checkpoint publication.
+    pub fn set_defer_deletes(&self, defer: bool) {
+        self.defer_deletes.set(defer);
+    }
+
+    /// Persists all deferred `KeyMutation::Delete` entries atomically to disk.
+    pub fn flush_deferred_deletes(&self) -> Result<(), CustodyRefusal> {
+        let deletes: Vec<CustodyHandle> = self.pending_deletes.borrow().clone();
+        if deletes.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.table.borrow().clone_objects();
+        let mut changed = false;
+        for handle in &deletes {
+            let purpose = handle.purpose();
+            if let Some(entry) = next.objects.get(&handle.custody_token())
+                && entry.purpose == purpose
+                && entry.lifecycle == CustodyLifecycle::Adopted
+            {
+                next.objects.remove(&handle.custody_token());
+                changed = true;
+            }
+        }
+        if changed {
+            let mut table = self.table.borrow_mut();
+            persist(&self.index, &next)?;
+            table.objects = next.objects;
+        }
+        self.pending_deletes.borrow_mut().clear();
+        Ok(())
     }
 
     /// The crypto provider this custody delegates key operations to.
@@ -200,6 +241,9 @@ impl<P> FileCustody<P> {
     /// — wrong purpose, absent or wrong-lifecycle object — changes nothing,
     /// and the persisted index only ever carries the whole applied set.
     pub fn apply_mutations(&mut self, mutations: &[KeyMutation]) -> Result<(), PortFailure> {
+        let defer = self.defer_deletes.get();
+        let mut deferred_deletes = Vec::new();
+        let mut mutated_now = false;
         let mut next = self.table.borrow().clone_objects();
         for mutation in mutations {
             match mutation {
@@ -219,6 +263,7 @@ impl<P> FileCustody<P> {
                         })
                         .ok_or(PortFailure::Unavailable)?;
                     entry.lifecycle = CustodyLifecycle::Adopted;
+                    mutated_now = true;
                 }
                 KeyMutation::Delete(handle) => {
                     let purpose = handle.purpose();
@@ -235,16 +280,26 @@ impl<P> FileCustody<P> {
                             if entry.purpose == purpose
                                 && entry.lifecycle == CustodyLifecycle::Adopted =>
                         {
-                            next.objects.remove(&handle.custody_token());
+                            if defer {
+                                deferred_deletes.push(*handle);
+                            } else {
+                                next.objects.remove(&handle.custody_token());
+                                mutated_now = true;
+                            }
                         }
                         _ => return Err(PortFailure::Unavailable),
                     }
                 }
             }
         }
-        let mut table = self.table.borrow_mut();
-        persist(&self.index, &next).map_err(|_| PortFailure::Unavailable)?;
-        table.objects = next.objects;
+        if mutated_now {
+            let mut table = self.table.borrow_mut();
+            persist(&self.index, &next).map_err(|_| PortFailure::Unavailable)?;
+            table.objects = next.objects;
+        }
+        if !deferred_deletes.is_empty() {
+            self.pending_deletes.borrow_mut().extend(deferred_deletes);
+        }
         Ok(())
     }
 
@@ -752,5 +807,40 @@ mod tests {
         let staged = custody.stage(CustodyPurpose::MlKem768Private).unwrap();
         custody.abort_ml_kem_768(staged);
         assert!(custody.ml_kem_768_public(staged).is_err());
+    }
+
+    #[test]
+    fn r4_p0_07_deferred_delete_keeps_replaced_key_until_flush() {
+        let (dir, mut custody) = custody();
+        custody.set_defer_deletes(true);
+        let old_key = custody.stage(CustodyPurpose::X25519Private).unwrap();
+        let new_key = custody.stage(CustodyPurpose::X25519Private).unwrap();
+        custody
+            .apply_mutations(&[KeyMutation::Adopt(old_key)])
+            .unwrap();
+        let old_adopted =
+            crate::ports::CustodyHandle::adopted(old_key.custody_token(), old_key.purpose());
+        let new_adopted =
+            crate::ports::CustodyHandle::adopted(new_key.custody_token(), new_key.purpose());
+
+        // Rotate: adopt new_key and delete old_key.
+        custody
+            .apply_mutations(&[
+                KeyMutation::Adopt(new_key),
+                KeyMutation::Delete(old_adopted),
+            ])
+            .unwrap();
+
+        // Simulate crash before checkpoint persist: BOTH old and new keys remain on disk!
+        let reopened_before_flush = FileCustody::open(dir.path(), fixed_provider()).unwrap();
+        assert!(reopened_before_flush.x25519_public(old_adopted).is_ok());
+        assert!(reopened_before_flush.x25519_public(new_adopted).is_ok());
+        drop(reopened_before_flush);
+
+        // Once checkpoint is durable, flush deletes old_key atomically.
+        custody.flush_deferred_deletes().unwrap();
+        let reopened_after_flush = FileCustody::open(dir.path(), fixed_provider()).unwrap();
+        assert!(reopened_after_flush.x25519_public(old_adopted).is_err());
+        assert!(reopened_after_flush.x25519_public(new_adopted).is_ok());
     }
 }

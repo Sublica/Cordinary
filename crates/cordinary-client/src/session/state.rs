@@ -50,6 +50,7 @@ const SCOPE_FILE: &str = "endpoint.scope";
 /// same `Versioned` value the caller's `save` just sealed.
 pub struct FileState<P> {
     memory: MemoryState<EndpointState, SdkPendingItem, P>,
+    custody: FileCustody<P>,
     checkpoint: PathBuf,
     generation: PathBuf,
     integrity: Rc<CheckpointIntegrityKey>,
@@ -61,6 +62,7 @@ impl<P> Clone for FileState<P> {
     fn clone(&self) -> Self {
         Self {
             memory: self.memory.clone(),
+            custody: self.custody.clone(),
             checkpoint: self.checkpoint.clone(),
             generation: self.generation.clone(),
             integrity: self.integrity.clone(),
@@ -126,6 +128,8 @@ where
             Some(_) => generation_floor(&generation)?,
             None => 0,
         };
+        custody.set_defer_deletes(true);
+        let custody_handle = custody.clone();
         let memory = match bytes {
             Some(bytes) => {
                 let sealed = EndpointCheckpoint::from_secret_bytes(bytes)
@@ -147,6 +151,7 @@ where
         };
         Ok(Self {
             memory,
+            custody: custody_handle,
             checkpoint,
             generation,
             integrity,
@@ -193,6 +198,11 @@ where
         write_atomic(&self.generation, &generation.to_be_bytes())
             .map_err(|_| PortFailure::Unavailable)?;
         self.minimum.set(generation);
+        // Flush deferred custody key deletions ONLY AFTER the new checkpoint
+        // and generation high-water mark are durably written and fsynced (R4-P0-07).
+        self.custody
+            .flush_deferred_deletes()
+            .map_err(|_| PortFailure::Unavailable)?;
         Ok(())
     }
 

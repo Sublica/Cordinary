@@ -791,6 +791,7 @@ fn prepare_snapshot_does_not_mutate_until_committed_and_supports_header_chain_an
         next_state_root: prep1.snapshot.next_state_root,
         snapshot_cid: prep1.snapshot.snapshot_cid,
         delta_cids: prep1.proof.delta_cids.clone(),
+        compacted_parent_hashes: Vec::new(),
         envelope: prep1.proof.envelope.clone(),
     };
     let mut proof_json_val = serde_json::to_value(&prep2.proof).unwrap();
@@ -1034,4 +1035,111 @@ fn blind_room_anchor_external_checkpoint_admits_post_snapshot_events() {
         compactor.admit_and_open_event(h_orphan, 2, &ev_orphan, snap_state_root, true),
         Err(RoomError::MissingParents(_))
     ));
+}
+
+#[test]
+fn r4_p0_01_epoch_transition_rejects_secret_fields_on_outer_wrapper() {
+    use cordinary::pactium::{
+        EpochTransitionPayload, hash_write_token_key, sign_epoch_transition_envelope,
+        verify_epoch_transition_envelope,
+    };
+    let alice = make_party(41, MemberRole::StateAuthority);
+    let room_id = [0x55; 32];
+    let payload = EpochTransitionPayload {
+        room_id: cordinary::pactium::encode_hex(&room_id),
+        prev_epoch: 0,
+        next_epoch: 1,
+        next_write_token_key_hash: hash_write_token_key(&[0x77; 32]),
+        next_tree_root_hex: None,
+        next_quorum_policy: None,
+        key_bundle_cid: None,
+        payload_cid: None,
+        parent_hashes: None,
+    };
+    let env = sign_epoch_transition_envelope(&payload, &[("alice", &alice.ml_dsa_seed)]).unwrap();
+    let resolver = |kid: &str| {
+        if kid == "alice" {
+            Some(alice.key.ml_dsa_87_public.clone())
+        } else {
+            None
+        }
+    };
+    let clean_val = serde_json::to_value(&env).unwrap();
+    assert!(verify_epoch_transition_envelope(&clean_val, &room_id, 0, &resolver, 1).is_ok());
+
+    let mut smuggled = clean_val.clone();
+    smuggled["nextWriteTokenKeyHex"] =
+        serde_json::json!(cordinary::pactium::encode_hex(&[0x77; 32]));
+    assert!(
+        verify_epoch_transition_envelope(&smuggled, &room_id, 0, &resolver, 1).is_err(),
+        "outer wrapper carrying nextWriteTokenKeyHex must fail closed"
+    );
+
+    let mut smuggled_extra = clean_val;
+    smuggled_extra["extraField"] = serde_json::json!("unexpected");
+    assert!(
+        verify_epoch_transition_envelope(&smuggled_extra, &room_id, 0, &resolver, 1).is_err(),
+        "SignedEnvelope with unknown outer field must fail closed"
+    );
+}
+
+#[test]
+fn r4_p0_03_inbound_snapshot_rejects_forged_compacted_parent_anchors() {
+    use cordinary::pactium::encode_hex;
+    use cordinary_client::RoomInboundSnapshot;
+    let alice = make_party(51, MemberRole::StateAuthority);
+    let bob = make_party(61, MemberRole::Member);
+    let room_id = [0x9b; 32];
+    let (epoch0, _) = EpochTreeState::create_genesis(
+        room_id,
+        vec![alice.key.clone(), bob.key.clone()],
+        &[0x45; 32],
+    )
+    .unwrap();
+    let mut alice_compactor = BlindRoomCompactor::new(epoch0.clone(), [0; 32]);
+    let mut bob_compactor = BlindRoomCompactor::new(epoch0.clone(), [0; 32]);
+
+    let ev1 =
+        seal_room_event(&epoch0, [1; 16], &[], b"ev1", &[0x12; 32], [1; 12], [2; 12]).unwrap();
+    let h1 = compute_dag_event_hash(0, 1, &[], &ev1.payload_cid);
+    alice_compactor
+        .admit_and_open_event(h1, 1, &ev1, h1, true)
+        .unwrap();
+
+    let prep = alice_compactor
+        .prepare_snapshot(
+            [11; 16],
+            b"{\"snap\":1}",
+            &[("alice", &alice.ml_dsa_seed)],
+            &[0x52; 32],
+            [3; 12],
+            [4; 12],
+        )
+        .unwrap();
+    let resolver = |kid: &str| {
+        if kid == "alice" {
+            Some(alice.key.ml_dsa_87_public.clone())
+        } else {
+            None
+        }
+    };
+
+    // Forged anchor not committed by the signed envelope MUST fail closed!
+    let forged = [0xfe; 32];
+    let mut proof_val = serde_json::to_value(&prep.proof).unwrap();
+    proof_val["compactedParentHashes"] = serde_json::json!([encode_hex(&h1), encode_hex(&forged)]);
+    let inbound_forged = RoomInboundSnapshot {
+        epoch: prep.snapshot.epoch,
+        prev_state_root: prep.snapshot.prev_state_root,
+        delta_merkle_root: prep.snapshot.delta_merkle_root,
+        next_state_root: prep.snapshot.next_state_root,
+        snapshot_cid: prep.snapshot.snapshot_cid,
+        encrypted_snapshot: prep.snapshot.encode().unwrap(),
+        pactium_proof_json: serde_json::to_vec(&proof_val).unwrap(),
+    };
+    let err = bob_compactor
+        .verify_and_apply_inbound_snapshot(&inbound_forged, Some(&resolver), 1)
+        .expect_err("forged compactedParentHashes must fail closed");
+    assert!(matches!(err, RoomError::InvalidSnapshotProof(_)));
+    assert_eq!(bob_compactor.current_state_root(), [0; 32]);
 }

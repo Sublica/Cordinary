@@ -812,7 +812,7 @@ pub fn verify_rfc6962_consistency_proof(
 
 /// One signature entry inside a Pactium v1 envelope.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvelopeSignature {
     pub alg: String,
     pub key_id: String,
@@ -823,7 +823,7 @@ pub struct EnvelopeSignature {
 
 /// Wrapped-core envelope convenience struct used by `cordinary-client` snapshots.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignedEnvelope {
     pub v: u64,
     pub crypto_suite: String,
@@ -1224,6 +1224,9 @@ fn verify_wrapped_or_flat_domain_envelope(
     let obj = envelope_json
         .as_object()
         .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+    if obj.contains_key("nextWriteTokenKeyHex") || obj.contains_key("writeTokenKeyHex") {
+        return Err(validation(ErrorCode::InvalidRepresentation));
+    }
     if obj.contains_key("core") {
         let wrapped: SignedEnvelope = serde_json::from_value(envelope_json.clone())
             .map_err(|_| validation(ErrorCode::InvalidRepresentation))?;
@@ -2220,6 +2223,24 @@ impl HashDagVerifier {
         self.compacted_anchors.iter().copied().collect()
     }
 
+    /// Returns sorted DAG event hashes whose `payload_cid` is contained in
+    /// `payload_cids` so snapshot compaction can bind pruned causal parents to
+    /// the signed snapshot envelope (`R4-P0-03`).
+    #[must_use]
+    pub fn event_hashes_for_payload_cids(&self, payload_cids: &[[u8; 32]]) -> Vec<[u8; 32]> {
+        if payload_cids.is_empty() {
+            return Vec::new();
+        }
+        let cid_set: BTreeSet<[u8; 32]> = payload_cids.iter().copied().collect();
+        let mut hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for (event_hash, node) in &self.nodes {
+            if cid_set.contains(&node.payload_cid) {
+                hashes.insert(*event_hash);
+            }
+        }
+        hashes.into_iter().collect()
+    }
+
     pub fn admit(&mut self, node: DagNode, enforce_event_hash: bool) -> DagVerdict {
         if enforce_event_hash {
             let expected = compute_dag_event_hash(
@@ -2455,8 +2476,45 @@ pub struct SnapshotTransitionHeader {
     pub snapshot_cid: [u8; 32],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delta_cids: Vec<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_vec_bytes32_or_hex"
+    )]
+    pub compacted_parent_hashes: Vec<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SignedEnvelope>,
+}
+
+fn deserialize_vec_bytes32_or_hex<'de, D>(deserializer: D) -> Result<Vec<[u8; 32]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<Value> = Vec::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let arr = match item {
+            Value::String(s) => decode_hex_32(s.strip_prefix("sha256:").unwrap_or(&s))
+                .map_err(|_| serde::de::Error::custom("invalid 32-byte hex digest"))?,
+            Value::Array(bytes) if bytes.len() == 32 => {
+                let mut arr = [0_u8; 32];
+                for (idx, b) in bytes.iter().enumerate() {
+                    arr[idx] = b
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| serde::de::Error::custom("expected byte 0..=255"))?;
+                }
+                arr
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "expected 32-byte array or 64-char hex string",
+                ));
+            }
+        };
+        out.push(arr);
+    }
+    Ok(out)
 }
 
 /// Outcome of verifying a snapshot or snapshot header chain against local state.
@@ -2631,6 +2689,124 @@ pub fn parse_snapshot_compacted_anchors(proof_json: &[u8]) -> Result<Vec<[u8; 32
         Some(Value::Null) | None => Ok(Vec::new()),
         Some(_) => Err(validation(ErrorCode::InvalidRepresentation)),
     }
+}
+
+fn collect_signed_anchors_from_envelope(
+    envelope: Option<&SignedEnvelope>,
+    out: &mut BTreeSet<[u8; 32]>,
+    saw_commitment_field: &mut bool,
+) -> Result<(), Error> {
+    let Some(env) = envelope else {
+        return Ok(());
+    };
+    let Some(core_obj) = env.core.as_object() else {
+        return Ok(());
+    };
+    let Some(raw) = core_obj.get("compactedParentHashes") else {
+        return Ok(());
+    };
+    *saw_commitment_field = true;
+    let items = raw
+        .as_array()
+        .ok_or_else(|| validation(ErrorCode::InvalidRepresentation))?;
+    for item in items {
+        let hash = match item {
+            Value::String(s) => decode_hex_32(s.strip_prefix("sha256:").unwrap_or(s))?,
+            _ => return Err(validation(ErrorCode::InvalidRepresentation)),
+        };
+        if hash == [0_u8; 32] {
+            return Err(validation(ErrorCode::InvalidRepresentation));
+        }
+        out.insert(hash);
+    }
+    Ok(())
+}
+
+/// Parses and validates `"compactedParentHashes"` against the signed snapshot
+/// commitment(s) on `proof` and any `header_chain` entries (`R4-P0-03`).
+///
+/// When `key_resolver` is `Some` and `min_signers > 0`, every envelope
+/// contributing anchors (both `proof.envelope` and any header envelope in
+/// `header_chain`) is cryptographically verified against `(key_resolver,
+/// min_signers)` so an attacker cannot inject anchors via an unverified
+/// header before `start_idx`. Forged or unsigned anchors fail closed with
+/// `ContentIdentityMismatch`.
+pub fn verify_snapshot_compacted_anchors(
+    proof_json: &[u8],
+    proof: &SnapshotConsistencyProof,
+    header_chain: &[SnapshotTransitionHeader],
+    key_resolver: Option<&KeyResolver<'_>>,
+    min_signers: usize,
+) -> Result<Vec<[u8; 32]>, Error> {
+    let anchors = parse_snapshot_compacted_anchors(proof_json)?;
+    if anchors.contains(&[0_u8; 32]) {
+        return Err(validation(ErrorCode::InvalidRepresentation));
+    }
+    let require_signed_binding = key_resolver.is_some() && min_signers > 0;
+    let mut signed_anchors = BTreeSet::new();
+    let mut saw_commitment_field = false;
+    if let Some(env) = proof.envelope.as_ref() {
+        let mut proof_has_anchors = false;
+        let mut proof_anchors = BTreeSet::new();
+        collect_signed_anchors_from_envelope(
+            Some(env),
+            &mut proof_anchors,
+            &mut proof_has_anchors,
+        )?;
+        if proof_has_anchors {
+            if let Some(resolver) = key_resolver {
+                verify_snapshot_envelope_binding(
+                    env,
+                    &proof.prev_state_root,
+                    &proof.delta_merkle_root,
+                    &proof.next_state_root,
+                    &proof.snapshot_cid,
+                    resolver,
+                    min_signers.max(1),
+                )?;
+            }
+            saw_commitment_field = true;
+            signed_anchors.extend(proof_anchors);
+        }
+    }
+    for header in header_chain {
+        if let Some(env) = header.envelope.as_ref() {
+            let mut hdr_has_anchors = false;
+            let mut hdr_anchors = BTreeSet::new();
+            collect_signed_anchors_from_envelope(
+                Some(env),
+                &mut hdr_anchors,
+                &mut hdr_has_anchors,
+            )?;
+            if hdr_has_anchors {
+                if let Some(resolver) = key_resolver {
+                    verify_snapshot_envelope_binding(
+                        env,
+                        &header.prev_state_root,
+                        &header.delta_merkle_root,
+                        &header.next_state_root,
+                        &header.snapshot_cid,
+                        resolver,
+                        min_signers.max(1),
+                    )?;
+                }
+                saw_commitment_field = true;
+                signed_anchors.extend(hdr_anchors);
+            }
+        }
+    }
+    if anchors.is_empty() {
+        return Ok(Vec::new());
+    }
+    if require_signed_binding || saw_commitment_field {
+        for anchor in &anchors {
+            if !signed_anchors.contains(anchor) {
+                return Err(validation(ErrorCode::ContentIdentityMismatch));
+            }
+        }
+    }
+    let dedup: BTreeSet<[u8; 32]> = anchors.into_iter().collect();
+    Ok(dedup.into_iter().collect())
 }
 
 /// Verifies a [`SnapshotConsistencyProof`] fail-closed before accepting a

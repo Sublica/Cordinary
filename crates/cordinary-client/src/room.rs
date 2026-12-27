@@ -24,7 +24,7 @@ use cordinary::blind_room::{
 use cordinary::pactium::{
     DagNode, DagVerdict, ENVELOPE_DOMAIN_SNAPSHOT, ForkReason, HashDagVerifier, KeyResolver,
     SnapshotApplyStatus, SnapshotConsistencyProof, SnapshotTransitionHeader, compute_merkle_root,
-    encode_hex, parse_snapshot_compacted_anchors, parse_snapshot_proof_with_chain, sign_envelope,
+    encode_hex, parse_snapshot_proof_with_chain, sign_envelope, verify_snapshot_compacted_anchors,
     verify_snapshot_consistency, verify_snapshot_header_chain,
 };
 
@@ -1059,9 +1059,14 @@ impl BlindRoomCompactor {
         )
         .map_err(RoomError::Crypto)?;
 
+        let compacted_parent_hashes = self.dag.event_hashes_for_payload_cids(&covered_delta_cids);
         let envelope = if signer_seeds.is_empty() {
             None
         } else {
+            let anchor_hexes: Vec<String> = compacted_parent_hashes
+                .iter()
+                .map(|h| encode_hex(h))
+                .collect();
             let core = serde_json::json!({
                 "roomId": encode_hex(&snapshot.room_id),
                 "epoch": snapshot.epoch,
@@ -1070,6 +1075,7 @@ impl BlindRoomCompactor {
                 "nextStateRoot": encode_hex(&snapshot.next_state_root),
                 "snapshotCid": encode_hex(&snapshot.snapshot_cid),
                 "foldedEventCount": snapshot.folded_event_count,
+                "compactedParentHashes": anchor_hexes,
             });
             Some(
                 sign_envelope(SNAPSHOT_ENVELOPE_DOMAIN, core, signer_seeds)
@@ -1110,7 +1116,15 @@ impl BlindRoomCompactor {
         }
         verify_snapshot_consistency(&prepared.proof, &self.current_state_root, None, 0)
             .map_err(RoomError::InvalidSnapshotProof)?;
-        self.commit_snapshot_internal(&prepared.snapshot, &prepared.covered_delta_cids, 0, &[])
+        let compacted_anchors = self
+            .dag
+            .event_hashes_for_payload_cids(&prepared.covered_delta_cids);
+        self.commit_snapshot_internal(
+            &prepared.snapshot,
+            &prepared.covered_delta_cids,
+            0,
+            &compacted_anchors,
+        )
     }
 
     /// Phase 2 of two-phase snapshot compaction given a station [`AppendReceipt`].
@@ -1129,11 +1143,12 @@ impl BlindRoomCompactor {
         {
             return Err(RoomError::InvalidCommitment);
         }
+        let compacted_anchors = self.dag.event_hashes_for_payload_cids(covered_delta_cids);
         self.commit_snapshot_internal(
             snapshot,
             covered_delta_cids,
             receipt.delivery_sequence.unwrap_or(0),
-            &[],
+            &compacted_anchors,
         )
     }
 
@@ -1299,8 +1314,14 @@ impl BlindRoomCompactor {
         }
         let (proof, chain) = parse_snapshot_proof_with_chain(&inbound.pactium_proof_json)
             .map_err(RoomError::InvalidSnapshotProof)?;
-        let compacted_anchors = parse_snapshot_compacted_anchors(&inbound.pactium_proof_json)
-            .map_err(RoomError::InvalidSnapshotProof)?;
+        let compacted_anchors = verify_snapshot_compacted_anchors(
+            &inbound.pactium_proof_json,
+            &proof,
+            &chain,
+            key_resolver,
+            min_signers,
+        )
+        .map_err(RoomError::InvalidSnapshotProof)?;
         let result = self.verify_and_apply_remote_snapshot_with_chain(
             &snapshot,
             &proof,

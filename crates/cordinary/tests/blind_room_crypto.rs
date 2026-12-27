@@ -502,6 +502,7 @@ fn epoch_transition_quorum_64_cap_header_chain_and_parent_canonicalization() {
         next_state_root: s1.next_state_root,
         snapshot_cid: s1.snapshot_cid,
         delta_cids: d1.clone(),
+        compacted_parent_hashes: Vec::new(),
         envelope: Some(e1),
     };
 
