@@ -464,9 +464,14 @@ pub fn derive_epoch_blind_token(
     state_root: &[u8; 32],
 ) -> [u8; 32] {
     let input = blind_token_input(ledger_id, epoch, state_root);
-    RustCryptoProvider
-        .hmac_sha256(epoch_key, &input)
-        .expect("32-byte HMAC key is always valid")
+    use hmac::{Hmac, Mac, digest::KeyInit};
+    // HMAC pads short keys to the hash block size. Use the infallible fixed-block API.
+    let mut block = hmac::digest::Key::<Hmac<sha2::Sha256>>::default();
+    block[..32].copy_from_slice(epoch_key);
+    let mut mac = Hmac::<sha2::Sha256>::new(&block);
+    block.as_mut_slice().zeroize();
+    mac.update(&input);
+    mac.finalize().into_bytes().into()
 }
 
 /// Constant-time verification of an epoch blind write token.

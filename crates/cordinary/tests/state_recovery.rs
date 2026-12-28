@@ -1,3 +1,4 @@
+#![cfg(test)]
 use cordinary::{
     Error, ErrorCode, Stage,
     state::{

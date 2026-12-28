@@ -1,3 +1,4 @@
+#![cfg(test)]
 use cordinary::provider::{
     AeadProvider, AgreementProvider, DigestProvider, KdfProvider, ML_DSA_65_PUBLIC_KEY_BYTES,
     ML_DSA_65_SIGNATURE_BYTES, ML_KEM_768_CIPHERTEXT_BYTES, ML_KEM_768_PUBLIC_KEY_BYTES,
@@ -311,5 +312,7 @@ fn direct_provider_pins_and_features_match_the_locked_graph() {
         let lock_entry = format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"");
         assert_eq!(lock.matches(&lock_entry).count(), 1);
     }
-    assert!(manifest.contains("unsafe_code = \"forbid\""));
+    assert!(manifest.contains("[lints]\nworkspace = true"));
+    let workspace = include_str!("../../../Cargo.toml");
+    assert!(workspace.contains("[workspace.lints.rust]\nunsafe_code = \"forbid\""));
 }

@@ -295,10 +295,11 @@ impl fmt::Debug for PendingRoomAppend {
 
 enum PendingOutcome {
     Append(oneshot::Sender<Result<AppendReceipt, RoomError>>),
-    Sync(oneshot::Sender<Result<SyncReceipt, RoomError>>),
+    Sync(oneshot::Sender<Result<(SyncReceipt, u64), RoomError>>),
 }
 
-type PendingMap = Mutex<HashMap<u32, PendingOutcome>>;
+// None fences all registrations before teardown notifies the old waiters.
+type PendingMap = Mutex<Option<HashMap<u32, PendingOutcome>>>;
 
 struct PendingGuard {
     pending: Arc<PendingMap>,
@@ -323,9 +324,13 @@ impl PendingGuard {
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         if self.armed
-            && let Ok(mut guard) = self.pending.lock()
+            && let Some(table) = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
         {
-            guard.remove(&self.request_id);
+            table.remove(&self.request_id);
         }
     }
 }
@@ -354,10 +359,16 @@ impl RoomWs {
     async fn close_graceful(&mut self) {
         match self {
             Self::Tls(ws) => {
-                let _ = tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None).await;
+                if tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None)
+                    .await
+                    .is_err()
+                { /* peer already disconnected */ }
             }
             Self::PlainLoopback(ws) => {
-                let _ = tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None).await;
+                if tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None)
+                    .await
+                    .is_err()
+                { /* peer already disconnected */ }
             }
         }
     }
@@ -367,6 +378,7 @@ impl RoomWs {
 pub struct BlindRoomClient {
     outbound: mpsc::Sender<Message>,
     inbound: mpsc::Receiver<Result<RoomInbound, RoomError>>,
+    received: u64,
     pending: Arc<PendingMap>,
     slots: Arc<Semaphore>,
     next_request: std::sync::atomic::AtomicU32,
@@ -384,6 +396,9 @@ impl BlindRoomClient {
         epoch_state: &EpochTreeState,
         state_root: [u8; 32],
     ) -> Result<Self, RoomError> {
+        if config.keepalive.is_zero() || config.max_inflight > Semaphore::MAX_PERMITS {
+            return Err(RoomError::Protocol);
+        }
         let url = url::Url::parse(&config.station_url).map_err(|_| RoomError::Protocol)?;
         let use_tls = match url.scheme() {
             "https" | "wss" => true,
@@ -450,7 +465,7 @@ impl BlindRoomClient {
 
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CHANNEL_CAPACITY);
-        let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<PendingMap> = Arc::new(Mutex::new(Some(HashMap::new())));
         let io_pending = Arc::clone(&pending);
         tokio::spawn(room_io_loop(
             ws,
@@ -464,6 +479,7 @@ impl BlindRoomClient {
         Ok(Self {
             outbound,
             inbound: inbound_rx,
+            received: 0,
             pending,
             slots: Arc::new(Semaphore::new(inflight)),
             next_request: std::sync::atomic::AtomicU32::new(1),
@@ -544,6 +560,8 @@ impl BlindRoomClient {
         self.pending
             .lock()
             .map_err(|_| RoomError::Protocol)?
+            .as_mut()
+            .ok_or(RoomError::Ambiguous)?
             .insert(request_id, PendingOutcome::Append(tx));
         let mut guard = PendingGuard::new(Arc::clone(&self.pending), request_id);
 
@@ -585,47 +603,61 @@ impl BlindRoomClient {
         from_epoch: u64,
         limit: u32,
     ) -> Result<SyncReceipt, RoomError> {
-        let permit = self
-            .slots
-            .clone()
-            .acquire_owned()
+        self.start_sync(known_heads, from_epoch, limit)
             .await
-            .map_err(|_| RoomError::Ambiguous)?;
-        let request_id = self.next_request_id();
-        let encoded = RoomClientFrame::SyncReq {
-            request_id,
-            known_heads,
-            from_epoch,
-            limit,
-        }
-        .encode()
-        .map_err(RoomError::Crypto)?;
-
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .map_err(|_| RoomError::Protocol)?
-            .insert(request_id, PendingOutcome::Sync(tx));
-        let mut guard = PendingGuard::new(Arc::clone(&self.pending), request_id);
-
-        if self
-            .outbound
-            .send(Message::Binary(encoded.into()))
-            .await
-            .is_err()
-        {
-            return Err(RoomError::Ambiguous);
-        }
-
-        let outcome = rx.await;
-        guard.disarm();
-        drop(permit);
-        match outcome {
-            Ok(result) => result,
-            Err(_) => Err(RoomError::Ambiguous),
-        }
+            .map(|(receipt, _)| receipt)
     }
 
+    fn start_sync(
+        &self,
+        known_heads: Vec<[u8; 32]>,
+        from_epoch: u64,
+        limit: u32,
+    ) -> impl std::future::Future<Output = Result<(SyncReceipt, u64), RoomError>> + use<> {
+        let request_id = self.next_request_id();
+        let slots = Arc::clone(&self.slots);
+        let pending = Arc::clone(&self.pending);
+        let outbound = self.outbound.clone();
+        async move {
+            let permit = slots
+                .acquire_owned()
+                .await
+                .map_err(|_| RoomError::Ambiguous)?;
+            let encoded = RoomClientFrame::SyncReq {
+                request_id,
+                known_heads,
+                from_epoch,
+                limit,
+            }
+            .encode()
+            .map_err(RoomError::Crypto)?;
+
+            let (tx, rx) = oneshot::channel();
+            pending
+                .lock()
+                .map_err(|_| RoomError::Protocol)?
+                .as_mut()
+                .ok_or(RoomError::Ambiguous)?
+                .insert(request_id, PendingOutcome::Sync(tx));
+            let mut guard = PendingGuard::new(Arc::clone(&pending), request_id);
+
+            if outbound
+                .send(Message::Binary(encoded.into()))
+                .await
+                .is_err()
+            {
+                return Err(RoomError::Ambiguous);
+            }
+
+            let outcome = rx.await;
+            guard.disarm();
+            drop(permit);
+            match outcome {
+                Ok(result) => result,
+                Err(_) => Err(RoomError::Ambiguous),
+            }
+        }
+    }
     /// Commits a compacted encrypted snapshot + Pactium consistency proof to the station.
     pub async fn commit_snapshot(
         &self,
@@ -663,6 +695,8 @@ impl BlindRoomClient {
         self.pending
             .lock()
             .map_err(|_| RoomError::Protocol)?
+            .as_mut()
+            .ok_or(RoomError::Ambiguous)?
             .insert(request_id, PendingOutcome::Append(tx));
         let mut guard = PendingGuard::new(Arc::clone(&self.pending), request_id);
 
@@ -721,7 +755,10 @@ impl BlindRoomClient {
     /// any automatic `ROOM_ACK`.
     pub async fn next_event(&mut self) -> Result<RoomInbound, RoomError> {
         match self.inbound.recv().await {
-            Some(Ok(item)) => Ok(item),
+            Some(Ok(item)) => {
+                self.received += 1;
+                Ok(item)
+            }
             Some(Err(err)) => Err(err),
             None => Err(RoomError::Ambiguous),
         }
@@ -731,7 +768,10 @@ impl BlindRoomClient {
     /// sending any automatic `ROOM_ACK`.
     pub fn try_next_event(&mut self) -> Result<Option<RoomInbound>, RoomError> {
         match self.inbound.try_recv() {
-            Ok(Ok(item)) => Ok(Some(item)),
+            Ok(Ok(item)) => {
+                self.received += 1;
+                Ok(Some(item))
+            }
             Ok(Err(err)) => Err(err),
             Err(mpsc::error::TryRecvError::Empty) => Ok(None),
             Err(mpsc::error::TryRecvError::Disconnected) => Err(RoomError::Ambiguous),
@@ -746,15 +786,47 @@ impl BlindRoomClient {
         from_epoch: u64,
         limit: u32,
     ) -> Result<SyncedRoomBatch, RoomError> {
-        let receipt = self.request_sync(known_heads, from_epoch, limit).await?;
+        // Drain while sending and waiting. The I/O task reports the exact number
+        // of frames preceding SYNC_DONE, so later live traffic stays queued.
+        let request = self.start_sync(known_heads, from_epoch, limit);
+        tokio::pin!(request);
         let mut events = Vec::new();
         let mut snapshots = Vec::new();
-        while let Some(item) = self.try_next_event()? {
-            match item {
-                RoomInbound::Event(ev) => events.push(ev),
-                RoomInbound::Snapshot(snap) => snapshots.push(snap),
+        let mut bytes = 0usize;
+        let mut done = None;
+        let receipt = loop {
+            if let Some((_, end)) = &done
+                && self.received >= *end
+            {
+                let (receipt, _) = done.take().ok_or(RoomError::Protocol)?;
+                break receipt;
             }
-        }
+            let item = tokio::select! {
+                biased;
+                result = &mut request, if done.is_none() => {
+                    done = Some(result?);
+                    continue;
+                }
+                frame = self.next_event() => frame?,
+            };
+            match item {
+                RoomInbound::Event(ev) => {
+                    bytes = bytes
+                        .saturating_add(ev.encrypted_event.len())
+                        .saturating_add(ev.pactium_envelope_json.as_ref().map_or(0, Vec::len));
+                    events.push(ev);
+                }
+                RoomInbound::Snapshot(snap) => {
+                    bytes = bytes
+                        .saturating_add(snap.encrypted_snapshot.len())
+                        .saturating_add(snap.pactium_proof_json.len());
+                    snapshots.push(snap);
+                }
+            }
+            if bytes > MAX_SYNC_ALL_BYTES || events.len() + snapshots.len() > MAX_SYNC_ALL_EVENTS {
+                return Err(RoomError::Protocol);
+            }
+        };
         Ok(SyncedRoomBatch {
             events,
             snapshots,
@@ -1429,6 +1501,7 @@ async fn room_io_loop(
 ) {
     let mut keepalive_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+    let mut delivered = 0u64;
     let mut awaiting_pong = false;
     let fatal = loop {
         tokio::select! {
@@ -1444,7 +1517,10 @@ async fn room_io_loop(
                             retry_after_ms,
                             delivery_sequence,
                         }) => {
-                            let slot = pending.lock().ok().and_then(|mut t| t.remove(&request_id));
+                            let slot = match pending.lock() {
+                                Ok(mut state) => state.as_mut().and_then(|t| t.remove(&request_id)),
+                                Err(_) => break RoomError::Protocol,
+                            };
                             let result = match outcome {
                                 RoomOutcome::Accepted => Ok(AppendReceipt {
                                     event_hash,
@@ -1459,9 +1535,7 @@ async fn room_io_loop(
                                     retry_after: retry_after_ms,
                                 }),
                             };
-                            if let Some(PendingOutcome::Append(tx)) = slot {
-                                let _ = tx.send(result);
-                            }
+                            if let Some(PendingOutcome::Append(tx)) = slot && tx.send(result).is_err() { continue; }
                         }
                         Ok(RoomStationFrame::SyncDone {
                             request_id,
@@ -1469,14 +1543,15 @@ async fn room_io_loop(
                             state_root,
                             has_more,
                         }) => {
-                            let slot = pending.lock().ok().and_then(|mut t| t.remove(&request_id));
-                            if let Some(PendingOutcome::Sync(tx)) = slot {
-                                let _ = tx.send(Ok(SyncReceipt {
+                            let slot = match pending.lock() {
+                                Ok(mut state) => state.as_mut().and_then(|t| t.remove(&request_id)),
+                                Err(_) => break RoomError::Protocol,
+                            };
+                            if let Some(PendingOutcome::Sync(tx)) = slot && tx.send(Ok((SyncReceipt {
                                     head_hashes,
                                     state_root,
                                     has_more,
-                                }));
-                            }
+                                }, delivered))).is_err() { continue; }
                         }
                         Ok(RoomStationFrame::Event {
                             delivery_sequence,
@@ -1504,6 +1579,7 @@ async fn room_io_loop(
                             {
                                 break RoomError::Ambiguous;
                             }
+                            delivered += 1;
                         }
                         Ok(RoomStationFrame::Snapshot {
                             epoch,
@@ -1529,6 +1605,7 @@ async fn room_io_loop(
                             {
                                 break RoomError::Ambiguous;
                             }
+                            delivered += 1;
                         }
                         _ => break RoomError::Protocol,
                     },
@@ -1562,19 +1639,32 @@ async fn room_io_loop(
             }
         }
     };
-    if let Ok(mut table) = pending.lock() {
-        for (_, slot) in table.drain() {
+    let detached = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(table) = detached {
+        for slot in table.into_values() {
             match slot {
                 PendingOutcome::Append(tx) => {
-                    let _ = tx.send(Err(fatal.clone()));
+                    if tx.send(Err(fatal.clone())).is_err() {
+                        continue;
+                    }
                 }
                 PendingOutcome::Sync(tx) => {
-                    let _ = tx.send(Err(fatal.clone()));
+                    if tx.send(Err(fatal.clone())).is_err() {
+                        continue;
+                    }
                 }
             }
         }
     }
-    let _ = inbound.send(Err(fatal)).await;
+    // All request waiters have already settled. Closing the sender after
+    // a full buffer lets the receiver drain it and observe disconnection.
+    match inbound.try_send(Err(fatal)) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_) | mpsc::error::TrySendError::Full(_)) => {
+        }
+    }
 }
 
 fn normalize_heads(mut heads: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
@@ -1656,4 +1746,73 @@ fn room_tls_connector(extra_roots: &[PathBuf]) -> Result<TlsConnector, RoomError
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sync_drains_before_done_and_stops_at_the_page_boundary() {
+        let (outbound, mut requests) = mpsc::channel(1);
+        let (frames, inbound) = mpsc::channel(1);
+        let pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let mut client = BlindRoomClient {
+            outbound,
+            inbound,
+            received: 0,
+            pending: Arc::clone(&pending),
+            slots: Arc::new(Semaphore::new(1)),
+            next_request: 1.into(),
+            room_id: [0; 32],
+            initial_epoch: 0,
+            initial_heads: vec![],
+            initial_state_root: [0; 32],
+        };
+        let producer = async {
+            requests.recv().await.unwrap();
+            for sequence in 1..=4 {
+                frames
+                    .send(Ok(RoomInbound::Event(RoomInboundEvent {
+                        delivery_sequence: sequence,
+                        epoch: 0,
+                        event_hash: [0; 32],
+                        parent_hashes: vec![],
+                        payload_cid: [0; 32],
+                        encrypted_event: vec![1],
+                        state_root: [0; 32],
+                        pactium_envelope_json: None,
+                    })))
+                    .await
+                    .unwrap();
+                if sequence == 3 {
+                    let mut pending = pending.lock().unwrap();
+                    let (_, PendingOutcome::Sync(tx)) =
+                        pending.as_mut().unwrap().drain().next().unwrap()
+                    else {
+                        panic!("missing sync")
+                    };
+                    tx.send(Ok((
+                        SyncReceipt {
+                            head_hashes: vec![],
+                            state_root: [0; 32],
+                            has_more: false,
+                        },
+                        sequence,
+                    )))
+                    .unwrap();
+                }
+            }
+        };
+        let (page, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(client.sync_page(vec![], 0, 3), producer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(page.unwrap().events.len(), 3);
+        assert!(
+            matches!(client.next_event().await.unwrap(), RoomInbound::Event(ev) if ev.delivery_sequence == 4)
+        );
+        assert!(requests.try_recv().is_err());
+    }
 }

@@ -80,15 +80,13 @@ impl SecurityAccounting {
             .claims
             .iter()
             .map(|claim| {
-                (
+                Some((
                     claim.id.as_str(),
-                    (
-                        claim.proof_model.as_deref().expect("proved claim model"),
-                        claim.proof_lemma.as_deref().expect("proved claim lemma"),
-                    ),
-                )
+                    (claim.proof_model.as_deref()?, claim.proof_lemma.as_deref()?),
+                ))
             })
-            .collect();
+            .collect::<Option<_>>()
+            .ok_or_else(|| accounting(ErrorCode::InvalidAuthorityInput))?;
         let semantic_sources: BTreeSet<_> = bindings
             .semantic_sources
             .iter()

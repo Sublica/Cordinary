@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Soak validation: reconnect, Station restart and backlog catch-up over a
 //! stateful local Station that speaks the real wire.
 //!
@@ -52,7 +53,11 @@ fn temp_dir() -> TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup: {}", error.kind());
+        }
     }
 }
 
@@ -203,19 +208,19 @@ async fn serve(
                 let kill = store.kill_epoch.subscribe();
                 let epoch = *store.kill_epoch.borrow();
                 tokio::spawn(async move {
-                    let _ = connection(socket, config, store, kill, epoch).await;
+                    if connection(socket, config, store, kill, epoch).await.is_err() { eprintln!("test connection ended"); }
                 });
             }
             ctl = control.recv() => {
                 match ctl {
                     Some(Control::KillConnections) => {
                         let next = *store.kill_epoch.borrow() + 1;
-                        let _ = store.kill_epoch.send(next);
+                        store.kill_epoch.send_replace(next);
                     }
                     Some(Control::Restart { downtime }) => {
                         // A restart kills every lane first, then the listener.
                         let next = *store.kill_epoch.borrow() + 1;
-                        let _ = store.kill_epoch.send(next);
+                        store.kill_epoch.send_replace(next);
                         drop(listener);
                         tokio::time::sleep(downtime).await;
                         // The port may briefly still be held; a real restart
@@ -327,7 +332,9 @@ async fn connection(
             assert!(!inflight.is_empty(), "pause must hold unacknowledged rows");
             store.pause_after_ack.store(u64::MAX, Ordering::SeqCst);
             store.paused.notify_one();
-            let _ = kill.changed().await;
+            if kill.changed().await.is_err() {
+                return Ok(());
+            }
             return Ok(());
         }
 

@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Checkpoint recovery: one committed Endpoint snapshot survives a process
 //! boundary and continues its ratchet.
 //!

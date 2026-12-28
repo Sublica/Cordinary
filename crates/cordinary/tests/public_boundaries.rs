@@ -45,7 +45,7 @@ impl ApplicationEffects for Unused {
 
 #[test]
 fn public_contract_symbols_are_usable_without_hidden_io() {
-    let _ = core::mem::size_of::<PendingItem>();
+    assert!(core::mem::size_of::<PendingItem>() > 0);
     let _ = drive_pending::<(), Unused, Unused, Unused>;
 }
 

@@ -17,6 +17,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use zeroize::{Zeroize, Zeroizing};
 
 use cordinary::endpoint::{IdentityPublic, IdentitySigningHandles};
 use cordinary::provider::{Provider, fixed_sha256};
@@ -47,11 +48,29 @@ impl std::fmt::Display for MintRefusal {
 impl std::error::Error for MintRefusal {}
 
 /// What this process proves ownership of during a handshake.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalIdentity {
     public: IdentityPublic,
     ed25519: u128,
     ml_dsa_65: u128,
+}
+
+impl Drop for LocalIdentity {
+    fn drop(&mut self) {
+        self.ed25519.zeroize();
+        self.ml_dsa_65.zeroize();
+    }
+}
+
+impl std::fmt::Debug for LocalIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalIdentity")
+            .field("public", &self.public)
+            .field("ed25519", &"[REDACTED]")
+            .field("ml_dsa_65", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalIdentity {
@@ -129,8 +148,10 @@ impl LocalIdentity {
             ed25519_token: hex(&self.ed25519.to_le_bytes()),
             ml_dsa_65_token: hex(&self.ml_dsa_65.to_le_bytes()),
         };
-        let body = serde_json::to_vec_pretty(&file)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let body = Zeroizing::new(
+            serde_json::to_vec_pretty(&file)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        );
         crate::providers::fs::write_atomic(&dir.join("identity.json"), &body)
     }
 
@@ -143,32 +164,31 @@ impl LocalIdentity {
     ///
     /// Returns the filesystem or deserialization error verbatim.
     pub fn load(dir: &Path) -> io::Result<Self> {
-        let body = fs::read(dir.join("identity.json"))?;
+        let body = Zeroizing::new(fs::read(dir.join("identity.json"))?);
         let file: IdentityFile = serde_json::from_slice(&body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "identity.json shape");
-        let mut state_digest = [0u8; 32];
-        state_digest.copy_from_slice(&unhex(&file.state_digest).ok_or_else(invalid)?);
-        let mut ed25519_key_id = [0u8; 32];
-        ed25519_key_id.copy_from_slice(&unhex(&file.ed25519_key_id).ok_or_else(invalid)?);
-        let mut ed25519_public = [0u8; 32];
-        ed25519_public.copy_from_slice(&unhex(&file.ed25519_public).ok_or_else(invalid)?);
-        let mut ml_dsa_65_key_id = [0u8; 32];
-        ml_dsa_65_key_id.copy_from_slice(&unhex(&file.ml_dsa_65_key_id).ok_or_else(invalid)?);
-        let mut ed25519 = [0u8; 16];
-        ed25519.copy_from_slice(&unhex(&file.ed25519_token).ok_or_else(invalid)?);
-        let mut ml_dsa_65 = [0u8; 16];
-        ml_dsa_65.copy_from_slice(&unhex(&file.ml_dsa_65_token).ok_or_else(invalid)?);
+        let state_digest = decode_hex_array::<32>(&file.state_digest).ok_or_else(invalid)?;
+        let ed25519_key_id = decode_hex_array::<32>(&file.ed25519_key_id).ok_or_else(invalid)?;
+        let ed25519_public = decode_hex_array::<32>(&file.ed25519_public).ok_or_else(invalid)?;
+        let ml_dsa_65_key_id =
+            decode_hex_array::<32>(&file.ml_dsa_65_key_id).ok_or_else(invalid)?;
+        let ml_dsa_65_public = unhex(&file.ml_dsa_65_public).ok_or_else(invalid)?;
+        if ml_dsa_65_public.len() != cordinary::provider::ML_DSA_65_PUBLIC_KEY_BYTES {
+            return Err(invalid());
+        }
+        let ed25519 = decode_hex_secret_array::<16>(&file.ed25519_token).ok_or_else(invalid)?;
+        let ml_dsa_65 = decode_hex_secret_array::<16>(&file.ml_dsa_65_token).ok_or_else(invalid)?;
         Ok(Self {
             public: IdentityPublic {
                 state_digest,
                 ed25519_key_id,
                 ed25519_public,
                 ml_dsa_65_key_id,
-                ml_dsa_65_public: unhex(&file.ml_dsa_65_public).ok_or_else(invalid)?,
+                ml_dsa_65_public,
             },
-            ed25519: u128::from_le_bytes(ed25519),
-            ml_dsa_65: u128::from_le_bytes(ml_dsa_65),
+            ed25519: u128::from_le_bytes(*ed25519),
+            ml_dsa_65: u128::from_le_bytes(*ml_dsa_65),
         })
     }
 
@@ -199,20 +219,20 @@ pub fn load_peer_identity(path: &Path) -> io::Result<IdentityPublic> {
     let file: PeerIdentityFile = serde_json::from_slice(&body)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "peer identity shape");
-    let mut state_digest = [0u8; 32];
-    state_digest.copy_from_slice(&unhex(&file.state_digest).ok_or_else(invalid)?);
-    let mut ed25519_key_id = [0u8; 32];
-    ed25519_key_id.copy_from_slice(&unhex(&file.ed25519_key_id).ok_or_else(invalid)?);
-    let mut ed25519_public = [0u8; 32];
-    ed25519_public.copy_from_slice(&unhex(&file.ed25519_public).ok_or_else(invalid)?);
-    let mut ml_dsa_65_key_id = [0u8; 32];
-    ml_dsa_65_key_id.copy_from_slice(&unhex(&file.ml_dsa_65_key_id).ok_or_else(invalid)?);
+    let state_digest = decode_hex_array::<32>(&file.state_digest).ok_or_else(invalid)?;
+    let ed25519_key_id = decode_hex_array::<32>(&file.ed25519_key_id).ok_or_else(invalid)?;
+    let ed25519_public = decode_hex_array::<32>(&file.ed25519_public).ok_or_else(invalid)?;
+    let ml_dsa_65_key_id = decode_hex_array::<32>(&file.ml_dsa_65_key_id).ok_or_else(invalid)?;
+    let ml_dsa_65_public = unhex(&file.ml_dsa_65_public).ok_or_else(invalid)?;
+    if ml_dsa_65_public.len() != cordinary::provider::ML_DSA_65_PUBLIC_KEY_BYTES {
+        return Err(invalid());
+    }
     Ok(IdentityPublic {
         state_digest,
         ed25519_key_id,
         ed25519_public,
         ml_dsa_65_key_id,
-        ml_dsa_65_public: unhex(&file.ml_dsa_65_public).ok_or_else(invalid)?,
+        ml_dsa_65_public,
     })
 }
 
@@ -274,23 +294,63 @@ struct IdentityFile {
     ml_dsa_65_token: String,
 }
 
+impl Drop for IdentityFile {
+    fn drop(&mut self) {
+        self.ed25519_token.zeroize();
+        self.ml_dsa_65_token.zeroize();
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
+        if let (Some(&hi), Some(&lo)) = (
+            DIGITS.get(usize::from(byte >> 4)),
+            DIGITS.get(usize::from(byte & 0x0f)),
+        ) {
+            out.push(char::from(hi));
+            out.push(char::from(lo));
+        }
     }
     out
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    let (chunks, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+    chunks
+        .iter()
+        .map(|&[hi, lo]| Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?))
         .collect()
+}
+
+fn decode_hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = unhex(text)?;
+    <[u8; N]>::try_from(bytes.as_slice()).ok()
+}
+
+fn decode_hex_secret_array<const N: usize>(text: &str) -> Option<Zeroizing<[u8; N]>> {
+    let (chunks, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() || chunks.len() != N {
+        return None;
+    }
+    let mut out = Zeroizing::new([0_u8; N]);
+    for (dst, &[hi, lo]) in out.iter_mut().zip(chunks.iter()) {
+        *dst = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -311,7 +371,11 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(error) = fs::remove_dir_all(&self.0)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("test cleanup: {}", error.kind());
+            }
         }
     }
 
@@ -377,6 +441,89 @@ mod tests {
         assert_eq!(
             custody.ed25519_public(handle).unwrap(),
             identity.public().ed25519_public
+        );
+    }
+    #[test]
+    fn debug_redacts_private_custody_tokens() {
+        let dir = temp();
+        let mut custody = FileCustody::open(dir.path(), fixed_provider()).unwrap();
+        let identity = LocalIdentity::mint(&mut custody).unwrap();
+        let rendered = format!("{identity:?}");
+        assert!(!rendered.contains(&identity.ed25519.to_string()));
+        assert!(!rendered.contains(&identity.ml_dsa_65.to_string()));
+        assert!(!rendered.contains(&hex(&identity.ed25519.to_le_bytes())));
+        assert!(!rendered.contains(&hex(&identity.ml_dsa_65.to_le_bytes())));
+        assert!(rendered.contains("REDACTED"));
+        assert!(rendered.contains(".."));
+    }
+
+    #[test]
+    fn malformed_identity_files_return_invalid_data_without_panicking() {
+        let dir = temp();
+        let mut custody = FileCustody::open(dir.path(), fixed_provider()).unwrap();
+        let identity = LocalIdentity::mint(&mut custody).unwrap();
+        identity.persist(dir.path()).unwrap();
+        identity.persist_peer(dir.path()).unwrap();
+
+        let original_id = fs::read_to_string(dir.path().join("identity.json")).unwrap();
+        let original_peer = fs::read_to_string(dir.path().join("peer-identity.json")).unwrap();
+
+        let set_field = |raw: &str, key: &str, value: String| -> Vec<u8> {
+            let mut parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+            parsed
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_owned(), serde_json::Value::String(value));
+            serde_json::to_vec(&parsed).unwrap()
+        };
+
+        // Non-ASCII UTF-8 bytes with even byte length would previously panic on slicing.
+        fs::write(
+            dir.path().join("identity.json"),
+            set_field(&original_id, "state_digest", "é".repeat(32)),
+        )
+        .unwrap();
+        let err = LocalIdentity::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Wrong-length valid hex would previously panic in copy_from_slice.
+        fs::write(
+            dir.path().join("identity.json"),
+            set_field(&original_id, "ed25519_token", "00".repeat(8)),
+        )
+        .unwrap();
+        let err = LocalIdentity::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Odd-length hex is rejected.
+        fs::write(
+            dir.path().join("identity.json"),
+            set_field(&original_id, "ed25519_key_id", "abc".to_owned()),
+        )
+        .unwrap();
+        let err = LocalIdentity::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Peer identity rejects non-ASCII and wrong-length fields too.
+        let peer_path = dir.path().join("peer-identity.json");
+        fs::write(
+            &peer_path,
+            set_field(&original_peer, "ed25519_public", "éé".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            load_peer_identity(&peer_path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        fs::write(
+            &peer_path,
+            set_field(&original_peer, "ml_dsa_65_key_id", "aa".repeat(16)),
+        )
+        .unwrap();
+        assert_eq!(
+            load_peer_identity(&peer_path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
     }
 }

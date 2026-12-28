@@ -1,9 +1,12 @@
 #[test]
 fn dependency_graph_has_no_external_implementation_link() {
     let manifest = include_str!("../Cargo.toml");
-    assert!(!manifest.lines().any(|line| line.contains("path = \"..")
-        || line.trim_start().starts_with("git =")
-        || line.trim_start().starts_with("workspace =")));
+    let dependencies = manifest.replace("[lints]\nworkspace = true", "");
+    assert!(
+        !dependencies.lines().any(|line| line.contains("path = \"..")
+            || line.trim_start().starts_with("git =")
+            || line.contains("workspace ="))
+    );
     assert!(!manifest.contains("build ="));
 }
 

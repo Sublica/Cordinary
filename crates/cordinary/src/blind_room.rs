@@ -550,9 +550,12 @@ impl EpochTreeState {
             info.extend_from_slice(&member.endpoint_id);
             RustCryptoProvider.hkdf_sha256(&self.room_id, seed, &info, &mut per_member)?;
 
-            let mut eph_x25519: [u8; 32] = per_member[0..32].try_into().expect("slice len");
-            let mut kem_entropy: [u8; 32] = per_member[32..64].try_into().expect("slice len");
-            let nonce: [u8; 12] = per_member[64..76].try_into().expect("slice len");
+            let mut eph_x25519 = [0_u8; 32];
+            eph_x25519.copy_from_slice(&per_member[0..32]);
+            let mut kem_entropy = [0_u8; 32];
+            kem_entropy.copy_from_slice(&per_member[32..64]);
+            let mut nonce = [0_u8; 12];
+            nonce.copy_from_slice(&per_member[64..76]);
             per_member.zeroize();
 
             let sender_x25519_public = RustCryptoProvider.x25519_public(&eph_x25519);
@@ -865,9 +868,12 @@ pub fn seal_disclosure_grant(
     info.extend_from_slice(&sealed.payload_cid);
     RustCryptoProvider.hkdf_sha256(&sealed.room_id, entropy, &info, &mut material)?;
 
-    let mut eph_x25519: [u8; 32] = material[0..32].try_into().expect("slice len");
-    let mut kem_entropy: [u8; 32] = material[32..64].try_into().expect("slice len");
-    let nonce: [u8; 12] = material[64..76].try_into().expect("slice len");
+    let mut eph_x25519 = [0_u8; 32];
+    eph_x25519.copy_from_slice(&material[0..32]);
+    let mut kem_entropy = [0_u8; 32];
+    kem_entropy.copy_from_slice(&material[32..64]);
+    let mut nonce = [0_u8; 12];
+    nonce.copy_from_slice(&material[64..76]);
     material.zeroize();
 
     let sender_x25519_public = RustCryptoProvider.x25519_public(&eph_x25519);

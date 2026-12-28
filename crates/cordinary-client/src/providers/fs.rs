@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use cordinary::provider::{AgreementProvider, SignatureProvider};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ports::{CustodyHandle, CustodyLifecycle, CustodyPurpose, KeyMutation, PortFailure};
 
@@ -31,6 +31,13 @@ struct Object {
     purpose: String,
     lifecycle: String,
     secret: String,
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.secret.zeroize();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,8 +169,7 @@ impl<P> FileCustody<P> {
         }
         if changed {
             let mut table = self.table.borrow_mut();
-            persist(&self.index, &next)?;
-            table.objects = next.objects;
+            publish(&self.index, &mut table, next)?;
         }
         self.pending_deletes.borrow_mut().clear();
         Ok(())
@@ -229,8 +235,7 @@ impl<P> FileCustody<P> {
             },
         );
         let mut table = self.table.borrow_mut();
-        persist(&self.index, &next)?;
-        table.objects = next.objects;
+        publish(&self.index, &mut table, next)?;
         Ok(handle)
     }
 
@@ -294,8 +299,7 @@ impl<P> FileCustody<P> {
         }
         if mutated_now {
             let mut table = self.table.borrow_mut();
-            persist(&self.index, &next).map_err(|_| PortFailure::Unavailable)?;
-            table.objects = next.objects;
+            publish(&self.index, &mut table, next).map_err(|_| PortFailure::Unavailable)?;
         }
         if !deferred_deletes.is_empty() {
             self.pending_deletes.borrow_mut().extend(deferred_deletes);
@@ -337,19 +341,31 @@ impl<P> FileCustody<P> {
         self.secret(handle, purpose, CustodyLifecycle::Adopted)
     }
 
-    fn abort(&mut self, staged: CustodyHandle, purpose: CustodyPurpose) {
+    /// Remove a staged handle, reporting publication or durability failures.
+    pub fn try_abort(
+        &mut self,
+        staged: CustodyHandle,
+        purpose: CustodyPurpose,
+    ) -> Result<(), CustodyRefusal> {
         let token = staged.custody_token();
         let mut next = self.table.borrow().clone_objects();
         let staged_present = next.objects.get(&token).is_some_and(|entry| {
             entry.purpose == purpose && entry.lifecycle == CustodyLifecycle::Staged
         });
         if !staged_present {
-            return;
+            return Ok(());
         }
         next.objects.remove(&token);
-        let mut table = self.table.borrow_mut();
-        if persist(&self.index, &next).is_ok() {
-            table.objects = next.objects;
+        publish(&self.index, &mut self.table.borrow_mut(), next)
+    }
+
+    fn abort(&mut self, staged: CustodyHandle, purpose: CustodyPurpose) {
+        // KeyCustody's abort methods have no return channel. Keep diagnostics free of key data.
+        if self.try_abort(staged, purpose).is_err() {
+            use std::io::Write;
+            if writeln!(std::io::stderr(), "custody abort persistence unconfirmed").is_err() {
+                // No secondary output channel during teardown.
+            }
         }
     }
 }
@@ -435,7 +451,7 @@ fn name_lifecycle(name: &str) -> Option<CustodyLifecycle> {
     })
 }
 
-fn encode_index(table: &Table) -> Zeroizing<Vec<u8>> {
+fn encode_index(table: &Table) -> Result<Zeroizing<Vec<u8>>, CustodyRefusal> {
     let objects = table
         .objects
         .iter()
@@ -449,7 +465,9 @@ fn encode_index(table: &Table) -> Zeroizing<Vec<u8>> {
             secret: hex(&entry.secret),
         })
         .collect();
-    Zeroizing::new(serde_json::to_vec(&Index { objects }).expect("the index shape serializes"))
+    serde_json::to_vec(&Index { objects })
+        .map(Zeroizing::new)
+        .map_err(|e| CustodyRefusal::Store(std::io::Error::other(e)))
 }
 
 fn decode_index(bytes: &[u8]) -> Result<Table, CustodyRefusal> {
@@ -478,22 +496,31 @@ fn decode_index(bytes: &[u8]) -> Result<Table, CustodyRefusal> {
             Entry {
                 purpose,
                 lifecycle,
-                secret: secret.into(),
+                secret,
             },
         );
     }
     Ok(table)
 }
 
-/// Atomically publishes `table`: temporary sibling, fsync, rename.
-fn persist(index: &Path, table: &Table) -> Result<(), CustodyRefusal> {
-    write_atomic(index, &encode_index(table)[..]).map_err(CustodyRefusal::Store)
+// Rename is the publication point. Directory sync can fail afterwards, but
+// the live table must already agree with what a new reader would open.
+fn publish(index: &Path, live: &mut Table, next: Table) -> Result<(), CustodyRefusal> {
+    let bytes = encode_index(&next)?;
+    write_and_rename(index, &bytes).map_err(CustodyRefusal::Store)?;
+    *live = next;
+    sync_parent(index).map_err(CustodyRefusal::Store)
 }
 
 /// Atomically publishes `bytes` at `path`: temporary sibling, fsync, rename,
 /// mode `0600` on unix. Shared by the custody index and the endpoint
 /// checkpoint file.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_and_rename(path, bytes)?;
+    sync_parent(path)
+}
+
+fn write_and_rename(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut temporary = path.as_os_str().to_os_string();
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
@@ -517,7 +544,19 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    std::fs::rename(&temporary, path)?;
+    std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+std::thread_local! { static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.replace(false) {
+        return Err(std::io::Error::other("injected directory sync failure"));
+    }
+    #[cfg(not(unix))]
+    let _parent = path.parent();
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -539,7 +578,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+fn unhex(text: &str) -> Option<Zeroizing<Vec<u8>>> {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(2) {
         return None;
@@ -551,12 +590,11 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
-        .collect()
+    let mut decoded = Zeroizing::new(Vec::with_capacity(bytes.len() / 2));
+    for &[hi, lo] in bytes.as_chunks::<2>().0 {
+        decoded.push(digit(hi)? << 4 | digit(lo)?);
+    }
+    Some(decoded)
 }
 
 fn map_crypto_error(error: cordinary::error::Error) -> PortFailure {
@@ -732,7 +770,11 @@ mod tests {
 
         impl Drop for TempDir {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                if let Err(error) = std::fs::remove_dir_all(&self.0)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("test cleanup: {}", error.kind());
+                }
             }
         }
     }
@@ -807,6 +849,38 @@ mod tests {
             crate::ports::CustodyHandle::adopted(staged.custody_token(), staged.purpose());
         assert!(reopened.x25519_public(adopted).is_ok());
         assert!(reopened.x25519_public(staged).is_err());
+    }
+
+    #[test]
+    fn publication_is_visible_even_when_directory_sync_fails() {
+        let (dir, mut custody) = custody();
+        super::FAIL_DIR_SYNC.set(true);
+        assert!(custody.stage(CustodyPurpose::X25519Private).is_err());
+        let reopened = FileCustody::open(dir.path(), fixed_provider()).unwrap();
+        let token = *reopened.table.borrow().objects.keys().next().unwrap();
+        assert!(custody.table.borrow().objects.contains_key(&token));
+        let staged = custody.stage(CustodyPurpose::X25519Private).unwrap();
+        super::FAIL_DIR_SYNC.set(true);
+        assert!(custody.try_abort(staged, staged.purpose()).is_err());
+        assert!(
+            !custody
+                .table
+                .borrow()
+                .objects
+                .contains_key(&staged.custody_token())
+        );
+        let reopened = FileCustody::open(dir.path(), fixed_provider()).unwrap();
+        assert!(
+            !reopened
+                .table
+                .borrow()
+                .objects
+                .contains_key(&staged.custody_token())
+        );
+        let before = custody.table.borrow().objects.len();
+        custody.index = dir.path().join("missing").join("index");
+        assert!(custody.stage(CustodyPurpose::X25519Private).is_err());
+        assert_eq!(custody.table.borrow().objects.len(), before);
     }
 
     #[test]

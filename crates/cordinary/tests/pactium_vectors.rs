@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Cross-language byte-for-byte golden vector verification against
 //! `Pactium/vectors/v1/*.json`.
 

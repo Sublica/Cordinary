@@ -288,7 +288,7 @@ impl GroupState {
                 input.extend_from_slice(&member.endpoint);
                 let digest = digest_provider.sha256(&input);
                 Projection {
-                    id: digest[..16].try_into().expect("fixed digest prefix"),
+                    id: digest.as_chunks::<16>().0[0],
                     message_id,
                     group_state_digest: state_digest,
                     recipient: member.endpoint,

@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Mailbox-transport integration tests against an in-process Station.
 //!
 //! The fake Station speaks the real wire: TLS-terminated WebSocket, the
@@ -36,7 +37,11 @@ fn temp_dir() -> TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup: {}", error.kind());
+        }
     }
 }
 
@@ -105,7 +110,7 @@ async fn serve(
                 conns.fetch_add(1, Ordering::SeqCst);
                 let b = behaviour.clone();
                 tokio::spawn(async move {
-                    let _ = handle_conn(socket, config, echoes_protocol, b, acks).await;
+                    if handle_conn(socket, config, echoes_protocol, b, acks).await.is_err() { eprintln!("test connection ended"); }
                 });
             }
             next = rx.recv() => {
@@ -508,7 +513,9 @@ async fn a_tls_handshake_failure_is_retryable_io() {
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             use tokio::io::AsyncWriteExt;
-            let _ = socket.write_all(b"not tls").await;
+            if socket.write_all(b"not tls").await.is_err() {
+                break;
+            }
         }
     });
     let station = Station {
@@ -657,11 +664,17 @@ async fn a_503_upgrade_is_retried_by_receive_loop() {
             hits2.fetch_add(1, Ordering::SeqCst);
             let mut request = vec![0_u8; 4096];
             use tokio::io::AsyncReadExt;
-            let _ = socket.read(&mut request).await;
+            if socket.read(&mut request).await.is_err() {
+                continue;
+            }
             use tokio::io::AsyncWriteExt;
-            let _ = socket
+            if socket
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
-                .await;
+                .await
+                .is_err()
+            {
+                continue;
+            }
         }
     });
     let credentials = Credentials::mint(
