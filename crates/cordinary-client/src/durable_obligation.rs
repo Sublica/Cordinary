@@ -351,16 +351,14 @@ impl<Payload: Clone> ObligationLedger<Payload> {
         }
         self.pre_admission.retain(|entry| entry.id != id);
         self.generation += 1;
+        let inserted = self.admitted.len();
         self.admitted.push(AdmittedObligation {
             id,
             payload,
             admitted_generation: self.generation,
             attempts: 0,
         });
-        Ok(self
-            .admitted
-            .last()
-            .expect("the obligation was just admitted"))
+        Ok(&self.admitted[inserted])
     }
 
     /// Record one delivery attempt against an admitted obligation.

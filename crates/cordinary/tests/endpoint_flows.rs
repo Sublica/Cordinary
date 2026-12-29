@@ -1,3 +1,4 @@
+#![cfg(test)]
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},

@@ -127,7 +127,22 @@ pub struct MailboxClient {
     runtime_flavor: tokio::runtime::RuntimeFlavor,
 }
 
-type PendingTable = std::sync::Mutex<HashMap<u32, oneshot::Sender<Result<(), StationError>>>>;
+type PendingTable =
+    std::sync::Mutex<Option<HashMap<u32, oneshot::Sender<Result<(), StationError>>>>>;
+
+struct Registration<'a>(&'a PendingTable, u32);
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            table.remove(&self.1);
+        }
+    }
+}
 
 impl MailboxClient {
     /// Opens the TLS 1.3 WebSocket, completes CHALLENGE → HELLO → READY,
@@ -163,6 +178,9 @@ impl MailboxClient {
         extra_roots: &[PathBuf],
         keepalive: Duration,
     ) -> Result<Self, StationError> {
+        if keepalive.is_zero() {
+            return Err(StationError::Protocol);
+        }
         let url = url::Url::parse(credentials.station()).map_err(|_| StationError::Protocol)?;
         match url.scheme() {
             "https" | "wss" => {}
@@ -237,7 +255,7 @@ impl MailboxClient {
 
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let (events, events_rx) = mpsc::unbounded_channel();
-        let pending: Arc<PendingTable> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending: Arc<PendingTable> = Arc::new(std::sync::Mutex::new(Some(HashMap::new())));
         let io_pending = pending.clone();
         tokio::spawn(io_loop(ws, outbound_rx, events, io_pending, keepalive));
 
@@ -274,7 +292,10 @@ impl MailboxClient {
         self.pending
             .lock()
             .map_err(|_| StationError::Protocol)?
+            .as_mut()
+            .ok_or(StationError::Ambiguous)?
             .insert(request_id, tx);
+        let _registration = Registration(&self.pending, request_id);
         let frame = ClientFrame::Send {
             request_id,
             handle: *handle.as_bytes(),
@@ -284,10 +305,6 @@ impl MailboxClient {
         .map_err(|_| StationError::Protocol)?;
         let sent = self.outbound.send(Message::Binary(frame.into()));
         if sent.is_err() {
-            self.pending
-                .lock()
-                .map_err(|_| StationError::Protocol)?
-                .remove(&request_id);
             return Err(StationError::Ambiguous);
         }
         let outcome = rx.await;
@@ -390,7 +407,10 @@ async fn io_loop(
                 match message {
                     Some(Ok(Message::Binary(bytes))) => match StationFrame::decode(&bytes) {
                         Ok(StationFrame::Result { request_id, outcome, failure_class, retry_after_ms }) => {
-                            let slot = pending.lock().ok().and_then(|mut table| table.remove(&request_id));
+                            let slot = match pending.lock() {
+                                Ok(mut table) => table.as_mut().and_then(|t| t.remove(&request_id)),
+                                Err(_) => break StationError::Protocol,
+                            };
                             let result = match outcome {
                                 cordinary::transport::TransportOutcome::Accepted => Ok(()),
                                 cordinary::transport::TransportOutcome::Rejected => Err(StationError::Rejected {
@@ -401,19 +421,17 @@ async fn io_loop(
                                     retry_after: retry_after_ms,
                                 }),
                             };
-                            if let Some(slot) = slot {
-                                let _ = slot.send(result);
-                            }
+                            if let Some(slot) = slot && slot.send(result).is_err() { continue; }
                         }
                         Ok(StationFrame::Deliver { delivery_sequence, handle, packet }) => {
-                            let _ = events.send(Ok(Event::Deliver {
+                            if events.send(Ok(Event::Deliver {
                                 sequence: delivery_sequence,
                                 handle: HandleToken::from_bytes(handle),
                                 packet,
-                            }));
+                            })).is_err() { break StationError::Ambiguous; }
                         }
                         Ok(StationFrame::Drained) => {
-                            let _ = events.send(Ok(Event::Drained));
+                            if events.send(Ok(Event::Drained)).is_err() { break StationError::Ambiguous; }
                         }
                         _ => break StationError::Protocol,
                     },
@@ -435,7 +453,7 @@ async fn io_loop(
                         // dropped. Send a graceful Close (1000) and flush so
                         // the station drops the socket now instead of
                         // holding a stale hibernated one.
-                        let _ = tokio_tungstenite::WebSocketStream::close(&mut ws, None).await;
+                        if tokio_tungstenite::WebSocketStream::close(&mut ws, None).await.is_err() { break StationError::Ambiguous; }
                         break StationError::Ambiguous;
                     }
                 }
@@ -451,12 +469,18 @@ async fn io_loop(
             }
         }
     };
-    if let Ok(mut table) = pending.lock() {
-        for (_, slot) in table.drain() {
-            let _ = slot.send(Err(fatal.clone()));
+    let detached = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(table) = detached {
+        for slot in table.into_values() {
+            if slot.send(Err(fatal.clone())).is_err() {
+                continue;
+            }
         }
     }
-    let _ = events.send(Err(fatal));
+    if events.send(Err(fatal)).is_err() { /* client already dropped */ }
 }
 
 fn upgrade_request(
@@ -518,4 +542,43 @@ fn tls_connector(extra_roots: &[PathBuf]) -> Result<TlsConnector, StationError> 
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unpolled_ack_future_sends_zero_frames() {
+        let (outbound, mut outbound_rx) = mpsc::unbounded_channel();
+        let (_events_tx, events) = mpsc::unbounded_channel();
+        let client = MailboxClient {
+            outbound,
+            events,
+            pending: Arc::new(std::sync::Mutex::new(Some(HashMap::new()))),
+            slots: Arc::new(Semaphore::new(1)),
+            next_request: std::sync::atomic::AtomicU32::new(1),
+            mailbox_id: [0; 16],
+            runtime_flavor: tokio::runtime::RuntimeFlavor::CurrentThread,
+        };
+        let fut = client.ack(7);
+        drop(fut);
+        assert!(outbound_rx.try_recv().is_err());
+
+        client.ack(7).await.expect("polled ack should enqueue");
+        assert!(outbound_rx.try_recv().is_ok());
+        let handle = HandleToken::from_bytes([0; 32]);
+        {
+            let future = client.send(handle, b"test");
+            tokio::pin!(future);
+            assert!(futures_util::poll!(&mut future).is_pending());
+            assert_eq!(client.pending.lock().unwrap().as_ref().unwrap().len(), 1);
+        }
+        assert!(client.pending.lock().unwrap().as_ref().unwrap().is_empty());
+        client.pending.lock().unwrap().take();
+        assert!(matches!(
+            client.send(handle, b"test").await,
+            Err(StationError::Ambiguous)
+        ));
+    }
 }

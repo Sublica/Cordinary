@@ -61,7 +61,7 @@ impl Transport for SubmitCarrier {
         match self
             .runtime
             .as_ref()
-            .expect("submit after drop")
+            .ok_or(PortFailure::Unavailable)?
             .block_on(self.client.send(self.handle, packet))
         {
             Ok(()) => Ok(TransportOutcome::Accepted),

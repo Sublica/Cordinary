@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Devnet acceptance: the full pairing handshake over a real Station.
 //!
 //! One test process plays both endpoints. Each endpoint owns one mailbox:
@@ -115,7 +116,11 @@ fn temp() -> TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup: {}", error.kind());
+        }
     }
 }
 

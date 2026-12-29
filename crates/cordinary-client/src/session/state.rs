@@ -226,17 +226,21 @@ fn integrity_key(
 ) -> Result<CheckpointIntegrityKey, PortFailure> {
     match std::fs::read(path) {
         Ok(bytes) => {
-            let bytes: [u8; 32] = bytes.try_into().map_err(|_| PortFailure::Unavailable)?;
+            let bytes = zeroize::Zeroizing::new(bytes);
+            let bytes = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| PortFailure::Unavailable)?;
             Ok(CheckpointIntegrityKey::from_secret_bytes(bytes))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if checkpoint_present {
                 return Err(PortFailure::Unavailable);
             }
-            let mut bytes = [0_u8; 32];
-            getrandom::fill(&mut bytes).map_err(|_| PortFailure::Unavailable)?;
-            write_atomic(path, &bytes).map_err(|_| PortFailure::Unavailable)?;
-            Ok(CheckpointIntegrityKey::from_secret_bytes(bytes))
+            let mut bytes = zeroize::Zeroizing::new([0_u8; 32]);
+            getrandom::fill(&mut bytes[..]).map_err(|_| PortFailure::Unavailable)?;
+            write_atomic(path, &bytes[..]).map_err(|_| PortFailure::Unavailable)?;
+            Ok(CheckpointIntegrityKey::from_secret_bytes(*bytes))
         }
         Err(_) => Err(PortFailure::Unavailable),
     }

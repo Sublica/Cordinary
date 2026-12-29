@@ -38,7 +38,9 @@ fn cordinary_manifest_forbids_prohibited_dependencies() {
             "prohibited dependency `{dep}` detected in crates/cordinary/Cargo.toml"
         );
     }
-    assert!(manifest.contains("unsafe_code = \"forbid\""));
+    assert!(manifest.contains("[lints]\nworkspace = true"));
+    let workspace = include_str!("../../../Cargo.toml");
+    assert!(workspace.contains("[workspace.lints.rust]\nunsafe_code = \"forbid\""));
 }
 
 #[test]

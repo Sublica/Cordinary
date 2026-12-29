@@ -37,10 +37,5 @@ webpki-roots = "1.0.11"
 tokio = { version = "1.53.3", features = ["test-util", "rt-multi-thread", "macros", "time", "sync", "net", "fs"] }
 rcgen = "0.13"
 
-[lints.rust]
-unsafe_code = "forbid"
-warnings = "deny"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-
+[lints]
+workspace = true

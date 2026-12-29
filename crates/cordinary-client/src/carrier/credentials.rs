@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::providers::fs::write_atomic;
 
@@ -51,6 +51,13 @@ struct CredentialRecord {
     mailbox_id: Option<String>,
 }
 
+impl Drop for CredentialRecord {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.device_secret.zeroize();
+    }
+}
+
 /// One admission credential: the Station base URL, the `btm1` token, the
 /// device Ed25519 seed, and the learned mailbox identity.
 pub struct Credentials {
@@ -66,7 +73,7 @@ impl Credentials {
     /// material is refused before any network use.
     pub fn load(store: &Path) -> Result<Self, CredentialsError> {
         let text = Zeroizing::new(std::fs::read_to_string(store)?);
-        let record: CredentialRecord =
+        let mut record: CredentialRecord =
             serde_json::from_str(&text).map_err(|_| CredentialsError::Invalid)?;
         if !record.token.starts_with(TOKEN_PREFIX) {
             return Err(CredentialsError::Invalid);
@@ -79,7 +86,8 @@ impl Credentials {
         secret.copy_from_slice(&secret_vec);
         let mailbox_id = record
             .mailbox_id
-            .map(|value| decode_base64(&value))
+            .as_deref()
+            .map(decode_base64)
             .transpose()?;
         if mailbox_id.as_ref().is_some_and(|id| id.len() != 16) {
             return Err(CredentialsError::Invalid);
@@ -89,8 +97,8 @@ impl Credentials {
             id.copy_from_slice(bytes.as_slice());
         }
         Ok(Self {
-            station: record.station,
-            token: Zeroizing::new(record.token),
+            station: std::mem::take(&mut record.station),
+            token: Zeroizing::new(std::mem::take(&mut record.token)),
             device_secret: secret,
             mailbox_id: mailbox_id.map(|_| id),
             store: Some(store.to_path_buf()),
@@ -147,7 +155,9 @@ impl Credentials {
             device_secret: encode_base64(&self.device_secret[..]),
             mailbox_id: self.mailbox_id.map(|id| encode_base64(&id)),
         };
-        let text = serde_json::to_string_pretty(&record).map_err(|_| CredentialsError::Invalid)?;
+        let text = Zeroizing::new(
+            serde_json::to_string_pretty(&record).map_err(|_| CredentialsError::Invalid)?,
+        );
         write_atomic(&store, text.as_bytes()).map_err(CredentialsError::Io)
     }
 
@@ -193,13 +203,13 @@ impl Credentials {
 
 /// Standard base64 decode for credential material (not wire-canonical
 /// base64url — the file format is a local concern).
-fn decode_base64(text: &str) -> Result<Vec<u8>, CredentialsError> {
+fn decode_base64(text: &str) -> Result<Zeroizing<Vec<u8>>, CredentialsError> {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = text.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(CredentialsError::Invalid);
     }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len() * 3 / 4));
     let mut acc = 0_u32;
     let mut bits = 0_u32;
     for (index, &byte) in bytes.iter().enumerate() {

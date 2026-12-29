@@ -1403,9 +1403,7 @@ fn ensure_live(state: &EndpointState) -> Result<(), Error> {
 
 fn pending_id<P: Provider>(provider: &P, kind: &[u8], bytes: &[u8]) -> PendingId {
     let digest = provider.sha256(&[b"CORDINARY-V1/PENDING-ID\0".as_slice(), kind, bytes].concat());
-    PendingId::from_token(u128::from_be_bytes(
-        digest[..16].try_into().expect("fixed digest prefix"),
-    ))
+    PendingId::from_token(u128::from_be_bytes(digest.as_chunks::<16>().0[0]))
 }
 
 fn capability_effect(

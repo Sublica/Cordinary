@@ -1,3 +1,4 @@
+#![cfg(test)]
 use std::{env, fs};
 
 use cordinary::{AuthorityBundle, ErrorCode};

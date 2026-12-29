@@ -232,9 +232,12 @@ where
                     // Release is the durable half of the commit: a failed release
                     // leaves the pending item for the next drain, and the station
                     // item still completes because the record was committed.
-                    let _ = self
+                    if let Err(error) = self
                         .endpoint
-                        .release_pending_plaintext(pending, &mut self.receiver);
+                        .release_pending_plaintext(pending, &mut self.receiver)
+                    {
+                        self.refused.push(error);
+                    }
                 }
                 Verdict::Done
             }

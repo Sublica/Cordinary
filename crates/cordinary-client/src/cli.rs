@@ -72,7 +72,9 @@ pub fn run(arguments: &[String], out: &mut impl Write, err: &mut impl Write) -> 
     let options = match Options::parse(&arguments[2..]) {
         Ok(options) => options,
         Err(message) => {
-            let _ = writeln!(err, "cordinary-client: {message}");
+            if writeln!(err, "cordinary-client: {message}").is_err() {
+                return Exit::FAILURE;
+            }
             return usage(err);
         }
     };
@@ -80,7 +82,9 @@ pub fn run(arguments: &[String], out: &mut impl Write, err: &mut impl Write) -> 
         return usage(err);
     }
     if let Err(message) = private_output::validate(command, &options) {
-        let _ = writeln!(err, "cordinary-client: {message}");
+        if writeln!(err, "cordinary-client: {message}").is_err() {
+            return Exit::FAILURE;
+        }
         return Exit::FAILURE;
     }
     // Multi-thread so the spawned mailbox io_loop keeps advancing while the
@@ -92,7 +96,9 @@ pub fn run(arguments: &[String], out: &mut impl Write, err: &mut impl Write) -> 
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            let _ = writeln!(err, "cordinary-client: tokio runtime: {error}");
+            if writeln!(err, "cordinary-client: tokio runtime: {error}").is_err() {
+                return Exit::FAILURE;
+            }
             return Exit::FAILURE;
         }
     };
@@ -100,16 +106,18 @@ pub fn run(arguments: &[String], out: &mut impl Write, err: &mut impl Write) -> 
     match result {
         Ok(()) => Exit(0),
         Err(message) => {
-            let _ = writeln!(err, "cordinary-client: {message}");
+            if writeln!(err, "cordinary-client: {message}").is_err() {
+                return Exit::FAILURE;
+            }
             Exit::FAILURE
         }
     }
 }
 
 fn usage(err: &mut impl Write) -> Exit {
-    let _ = err.write_all(
+    if err.write_all(
         b"usage:\n  cordinary-client enroll --station URL --invitation-file PATH --credentials FILE [--ca PATH]\n  cordinary-client handle --credentials FILE\n  cordinary-client send --credentials FILE --handle TOKEN [--file PATH|-] [--ca PATH]\n  cordinary-client receive --credentials FILE --spool DIR [--follow] [--ca PATH] [--reconnect-initial-ms N] [--reconnect-multiplier N] [--reconnect-cap-ms N]\n  cordinary-client init --dir DIR --authority BUNDLE\n  cordinary-client offer --dir DIR --authority BUNDLE --handle TOKEN --sequence N [--from T] [--until T] --authority-digest HEX64 [--out FILE|-]\n  cordinary-client begin --dir DIR --authority BUNDLE --offer FILE|- --reply-handle TOKEN --authority-digest HEX64 [--out FILE|-]\n  cordinary-client accept --dir DIR --authority BUNDLE --peer FILE --authority-digest HEX64 --session-handle TOKEN [--in FILE|-] [--out FILE|-]\n  cordinary-client finish --dir DIR --authority BUNDLE [--in FILE|-]\n  cordinary-client dispatch --dir DIR --role responder|initiator --authority BUNDLE --credentials FILE --handle TOKEN [--out DIR] [--ca PATH]\n  cordinary-client record-send --dir DIR --role responder|initiator --authority BUNDLE --credentials FILE --handle TOKEN [--file PATH|-] [--ca PATH]\n  cordinary-client record-read --dir DIR --role responder|initiator --authority BUNDLE --spool DIR --handle TOKEN --out DIR\n",
-    );
+    ).is_err() { return Exit::FAILURE; }
     Exit::USAGE
 }
 
@@ -349,8 +357,11 @@ fn receive(
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         std::thread::spawn(move || {
             let mut byte = [0_u8; 1];
-            let _ = std::io::stdin().read(&mut byte);
-            let _ = stop_tx.send(true);
+            // EOF, read failure and an explicit byte all request shutdown.
+            if std::io::stdin().read(&mut byte).is_err() {
+                eprintln!("cordinary-client: stop input unavailable");
+            }
+            stop_tx.send_replace(true);
         });
         match rt.block_on(receive_loop(
             &credentials,
@@ -1208,7 +1219,11 @@ mod tests {
         };
         assert_eq!(refused_count, 0, "refused/ must contain 0 files");
 
-        let _ = std::fs::remove_dir_all(&root);
+        if let Err(error) = std::fs::remove_dir_all(&root)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("test cleanup: {}", error.kind());
+        }
     }
 
     #[test]
@@ -1414,7 +1429,11 @@ mod tests {
             "transient error must not move packet to refused/"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
+        if let Err(error) = std::fs::remove_dir_all(&root)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("test cleanup: {}", error.kind());
+        }
     }
 
     #[test]
@@ -1553,6 +1572,10 @@ mod tests {
             .collect();
         assert_eq!(got, vec![b"valid-after-bad-dh".to_vec()]);
 
-        let _ = std::fs::remove_dir_all(&root);
+        if let Err(error) = std::fs::remove_dir_all(&root)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("test cleanup: {}", error.kind());
+        }
     }
 }

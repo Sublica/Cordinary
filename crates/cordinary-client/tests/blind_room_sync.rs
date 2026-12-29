@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! End-to-end async `cordinary.room.v1` blind-room sync, sliding-window
 //! pipelining, encrypted snapshot compaction, zero-plaintext server verification,
 //! and malicious server fork/tamper rejection tests.
@@ -124,13 +125,17 @@ async fn spawn_blind_room_station(
                 }
                 .encode()
                 .unwrap();
-                let _ = ws.send(Message::Binary(ready.into())).await;
+                if ws.send(Message::Binary(ready.into())).await.is_err() {
+                    return;
+                }
 
                 while let Some(Ok(msg)) = ws.next().await {
                     let bytes = match msg {
                         Message::Binary(b) => b,
                         Message::Ping(p) => {
-                            let _ = ws.send(Message::Pong(p)).await;
+                            if ws.send(Message::Pong(p)).await.is_err() {
+                                return;
+                            }
                             continue;
                         }
                         Message::Pong(_) => continue,
@@ -179,7 +184,9 @@ async fn spawn_blind_room_station(
                             }
                             .encode()
                             .unwrap();
-                            let _ = ws.send(Message::Binary(res.into())).await;
+                            if ws.send(Message::Binary(res.into())).await.is_err() {
+                                return;
+                            }
                         }
                         Ok(RoomClientFrame::SyncReq {
                             request_id,
@@ -239,7 +246,9 @@ async fn spawn_blind_room_station(
                                 }
                                 .encode()
                                 .unwrap();
-                                let _ = ws.send(Message::Binary(frame.into())).await;
+                                if ws.send(Message::Binary(frame.into())).await.is_err() {
+                                    return;
+                                }
                             }
                             for snap in snapshots {
                                 last_root = snap.next;
@@ -254,7 +263,9 @@ async fn spawn_blind_room_station(
                                 }
                                 .encode()
                                 .unwrap();
-                                let _ = ws.send(Message::Binary(frame.into())).await;
+                                if ws.send(Message::Binary(frame.into())).await.is_err() {
+                                    return;
+                                }
                             }
                             let heads: Vec<[u8; 32]> = frontier.into_iter().collect();
                             let done = RoomStationFrame::SyncDone {
@@ -265,7 +276,9 @@ async fn spawn_blind_room_station(
                             }
                             .encode()
                             .unwrap();
-                            let _ = ws.send(Message::Binary(done.into())).await;
+                            if ws.send(Message::Binary(done.into())).await.is_err() {
+                                return;
+                            }
                         }
                         Ok(RoomClientFrame::SnapshotCommit {
                             request_id,
@@ -302,7 +315,9 @@ async fn spawn_blind_room_station(
                             }
                             .encode()
                             .unwrap();
-                            let _ = ws.send(Message::Binary(res.into())).await;
+                            if ws.send(Message::Binary(res.into())).await.is_err() {
+                                return;
+                            }
                         }
                         Ok(RoomClientFrame::Ack { delivery_sequence }) => {
                             store
@@ -831,7 +846,11 @@ fn spool_two_phase_peek_preserves_packet_until_ack() {
 
     let tmp =
         std::env::temp_dir().join(format!("cordinary-spool-two-phase-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err(error) = std::fs::remove_dir_all(&tmp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup: {}", error.kind());
+    }
     let mut spool = Spool::open(&tmp).expect("open spool");
     let handle = HandleToken::from_bytes([0x5a; 32]);
     assert_eq!(spool.accept(7, handle, b"opaque-packet"), Verdict::Done);
@@ -851,7 +870,11 @@ fn spool_two_phase_peek_preserves_packet_until_ack() {
     // Phase 2: ack deletes after persist succeeds.
     spool.ack(path, false).expect("ack");
     assert!(!path.exists(), "ack MUST delete spool file after persist");
-    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err(error) = std::fs::remove_dir_all(&tmp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup: {}", error.kind());
+    }
 }
 
 #[test]
